@@ -1,0 +1,120 @@
+"""FastAPI TestClient tests for loom_brain 3-tier decision cascade."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from loom_brain.app import create_app
+from loom_brain.gemini_engine import GeminiDecisionEngine
+from loom_brain.laya_engine import LayaEngine, LayaPrediction
+
+
+class _StubLaya(LayaEngine):
+    def __init__(self, tier: str = "local_small", conf: float = 0.92, fail: bool = False) -> None:
+        super().__init__(agent=object())
+        self._tier = tier
+        self._conf = conf
+        self._fail = fail
+
+    def predict_sync(self, messages: list[dict[str, Any]]) -> LayaPrediction:
+        if self._fail:
+            raise RuntimeError("laya failure")
+        return LayaPrediction(
+            tier=self._tier,  # type: ignore[arg-type]
+            confidence=self._conf,
+            probabilities={self._tier: self._conf},
+        )
+
+
+class _FailingGemini(GeminiDecisionEngine):
+    async def decide(self, messages: list[dict[str, Any]], has_multimodal: bool = False) -> Any:
+        raise RuntimeError("tier2 total outage")
+
+
+def test_healthz_and_readyz() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+    )
+    client = TestClient(app)
+    h = client.get("/healthz")
+    assert h.status_code == 200
+    assert h.json()["laya_loaded"] is True
+    assert h.json()["gemini_configured"] is False
+
+    r = client.get("/readyz")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ready"
+
+
+def test_tier1_high_confidence_fast_path() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.93),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Capital of Japan?"}]},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tier"] == "local_small"
+    assert data["decision_source"] == "laya_local"
+    assert data["escalated"] is False
+
+
+def test_tier2_escalation_on_low_confidence_and_multimodal() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.60),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+    )
+    client = TestClient(app)
+
+    # Low confidence triggers Tier 2 (offline heuristic_fallback)
+    resp = client.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Write a Python function to reverse a list."}]},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["decision_source"] == "heuristic_fallback"
+    assert data["escalated"] is True
+    assert data["escalation_reason"] == "low_confidence"
+
+    # Multimodal triggers Tier 2 directly
+    resp_mm = client.post(
+        "/v1/decide",
+        json={
+            "has_multimodal": True,
+            "messages": [{"role": "user", "content": "Describe this image"}],
+        },
+    )
+    assert resp_mm.status_code == 200
+    mm_data = resp_mm.json()
+    assert mm_data["decision_source"] == "heuristic_fallback"
+    assert mm_data["tier"] == "frontier_reasoning"
+    assert mm_data["escalation_reason"] == "multimodal_payload"
+
+
+def test_tier3_safe_default_when_all_tiers_fail() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(fail=True),
+        gemini_engine=_FailingGemini(api_key=""),
+        preload_laya=False,
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["tier"] == "local_medium"
+    assert data["decision_source"] == "safe_default"
+    assert data["confidence"] == 0.0
