@@ -72,6 +72,7 @@ Evaluated at 500 input / 250 output tokens per request against the `frontier_rea
 
 ## Documentation
 
+- [Plain-English Visual Guide (PDF)](docs/LOOM_GUIDE.pdf)
 - [Architecture](docs/ARCHITECTURE.md)
 - [API Specification](docs/API_SPECIFICATION.md)
 - [Deployment Guide](docs/DEPLOYMENT.md)
