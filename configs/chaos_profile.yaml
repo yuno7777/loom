@@ -1,0 +1,62 @@
+version: "1.0"
+seed: 42
+profiles:
+  normal:
+    local_small:
+      ttft_ms: 8
+      itl_ms: 2
+      tokens_per_response: 16
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+    local_medium:
+      ttft_ms: 20
+      itl_ms: 5
+      tokens_per_response: 24
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+    frontier_reasoning:
+      ttft_ms: 60
+      itl_ms: 12
+      tokens_per_response: 32
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+  load_bench:
+    # Zero artificial sleep for measuring pure proxy + cache + failover overhead at 2M-5M requests
+    local_small:
+      ttft_ms: 0
+      itl_ms: 0
+      tokens_per_response: 8
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+    local_medium:
+      ttft_ms: 0
+      itl_ms: 0
+      tokens_per_response: 8
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+    frontier_reasoning:
+      ttft_ms: 0
+      itl_ms: 0
+      tokens_per_response: 8
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+  chaos_failover:
+    local_small:
+      ttft_ms: 2
+      itl_ms: 1
+      tokens_per_response: 8
+      error_429_rate: 0.35
+      error_502_rate: 0.15
+    local_medium:
+      ttft_ms: 4
+      itl_ms: 1
+      tokens_per_response: 8
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+    frontier_reasoning:
+      ttft_ms: 8
+      itl_ms: 2
+      tokens_per_response: 8
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+active_profile: "normal"

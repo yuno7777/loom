@@ -1,0 +1,28 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Rust
+/target
+**/*.rs.bk
+
+# Python
+python/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Generated benchmark corpus (large files)
+bench/corpus/zipf_corpus.jsonl
+bench/corpus/zipf_buckets/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,40 @@
+version: "1.0"
+cascade:
+  local_confidence_threshold: 0.85
+  brain_timeout_ms: 5000
+  safe_default_tier: "local_medium"
+  block_on_prompt_injection: true
+  injection_probability_threshold: 0.80
+
+cache:
+  enabled: true
+  ttl_seconds: 3600
+  prefix_window_messages: 4
+  bypass_header: "X-Loom-Cache-Bypass"
+
+circuit_breaker:
+  failure_threshold: 5
+  recovery_timeout_ms: 15000
+  half_open_max_probes: 2
+
+tiers:
+  local_small:
+    upstream_url: "${LOOM_UPSTREAM_URL:-http://127.0.0.1:8081}/v1/chat/completions"
+    model_id: "loom-local-small-8b"
+    input_cost_per_1m_usd: 0.05
+    output_cost_per_1m_usd: 0.10
+    failover_chain: ["local_medium", "frontier_reasoning"]
+  local_medium:
+    upstream_url: "${LOOM_UPSTREAM_URL:-http://127.0.0.1:8081}/v1/chat/completions"
+    model_id: "loom-local-medium-32b"
+    input_cost_per_1m_usd: 0.25
+    output_cost_per_1m_usd: 0.60
+    failover_chain: ["frontier_reasoning", "local_small"]
+  frontier_reasoning:
+    upstream_url: "${LOOM_UPSTREAM_URL:-http://127.0.0.1:8081}/v1/chat/completions"
+    model_id: "loom-frontier-reasoning"
+    input_cost_per_1m_usd: 5.00
+    output_cost_per_1m_usd: 15.00
+    failover_chain: ["local_medium"]
+
+baseline_tier: "frontier_reasoning"

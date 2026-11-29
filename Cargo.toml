@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/loom-proxy",
+    "rust/mock-upstream",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+authors = ["Loom Contributors"]
