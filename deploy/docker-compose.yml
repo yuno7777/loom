@@ -1,0 +1,108 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: loom-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mock-upstream:
+    build:
+      context: ..
+      dockerfile: rust/mock-upstream/Dockerfile
+    container_name: loom-mock-upstream
+    ports:
+      - "${LOOM_UPSTREAM_PORT:-8081}:8081"
+    environment:
+      LOOM_UPSTREAM_PORT: "8081"
+      LOOM_CHAOS_PROFILE_PATH: "/app/configs/chaos_profile.yaml"
+      RUST_LOG: "${RUST_LOG:-info,mock_upstream=info}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  loom-brain:
+    build:
+      context: ..
+      dockerfile: python/Dockerfile
+    container_name: loom-brain
+    ports:
+      - "${LOOM_BRAIN_PORT:-8000}:8000"
+    environment:
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      LOOM_LOCAL_CONFIDENCE_THRESHOLD: "${LOOM_LOCAL_CONFIDENCE_THRESHOLD:-0.85}"
+      LOOM_DEVICE: "${LOOM_DEVICE:-cpu}"
+      LOOM_ALLOW_TEST_HOOKS: "${LOOM_ALLOW_TEST_HOOKS:-true}"
+      HF_HOME: "/root/.cache/huggingface"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  loom-proxy:
+    build:
+      context: ..
+      dockerfile: rust/loom-proxy/Dockerfile
+    container_name: loom-proxy
+    ports:
+      - "${LOOM_PROXY_PORT:-8080}:8080"
+    environment:
+      LOOM_PROXY_PORT: "8080"
+      LOOM_BRAIN_URL: "http://loom-brain:8000"
+      LOOM_REDIS_URL: "redis://redis:6379"
+      LOOM_UPSTREAM_URL: "http://mock-upstream:8081"
+      LOOM_ROUTING_POLICY_PATH: "/app/configs/routing_policy.yaml"
+      RUST_LOG: "${RUST_LOG:-info,loom_proxy=info}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      mock-upstream:
+        condition: service_healthy
+      loom-brain:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: loom-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      loom-proxy:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: loom-grafana
+    ports:
+      - "${LOOM_GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: loom-admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  hf_cache:
