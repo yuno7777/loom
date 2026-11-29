@@ -1,0 +1,89 @@
+{
+  "dataset_size": 120,
+  "device": "cpu",
+  "gemini_configured": false,
+  "pricing_assumptions": {
+    "avg_input_tokens": 500,
+    "avg_output_tokens": 250,
+    "tier_pricing_usd_per_1m": {
+      "local_small": [
+        0.05,
+        0.1
+      ],
+      "local_medium": [
+        0.25,
+        0.6
+      ],
+      "frontier_reasoning": [
+        5.0,
+        15.0
+      ]
+    }
+  },
+  "strategies": [
+    {
+      "strategy": "heuristic_only",
+      "status": "EVALUATED",
+      "routing_samples": 110,
+      "injection_samples": 10,
+      "routing_accuracy_pct": 90.0,
+      "macro_f1": 0.9022,
+      "under_routing_rate_pct": 16.67,
+      "injection_recall_pct": 100.0,
+      "latency_p50_ms": 0.02,
+      "latency_p95_ms": 0.044,
+      "latency_p99_ms": 0.054,
+      "blended_cost_per_1m_req_usd": 1532.73,
+      "baseline_frontier_cost_per_1m_req_usd": 6250.0,
+      "cost_reduction_pct": 75.48
+    },
+    {
+      "strategy": "laya_local_only",
+      "status": "EVALUATED",
+      "routing_samples": 110,
+      "injection_samples": 10,
+      "routing_accuracy_pct": 86.36,
+      "macro_f1": 0.8555,
+      "under_routing_rate_pct": 0.0,
+      "injection_recall_pct": 0.0,
+      "latency_p50_ms": 502.094,
+      "latency_p95_ms": 1680.084,
+      "latency_p99_ms": 13063.075,
+      "blended_cost_per_1m_req_usd": 2468.41,
+      "baseline_frontier_cost_per_1m_req_usd": 6250.0,
+      "cost_reduction_pct": 60.51
+    },
+    {
+      "strategy": "gemini_decision_1_only",
+      "status": "SKIPPED (no GEMINI_API_KEY)",
+      "routing_samples": 0,
+      "injection_samples": 0,
+      "routing_accuracy_pct": null,
+      "macro_f1": null,
+      "under_routing_rate_pct": null,
+      "injection_recall_pct": null,
+      "latency_p50_ms": null,
+      "latency_p95_ms": null,
+      "latency_p99_ms": null,
+      "blended_cost_per_1m_req_usd": null,
+      "baseline_frontier_cost_per_1m_req_usd": null,
+      "cost_reduction_pct": null
+    },
+    {
+      "strategy": "cascade",
+      "status": "EVALUATED",
+      "routing_samples": 110,
+      "injection_samples": 10,
+      "routing_accuracy_pct": 90.0,
+      "macro_f1": 0.9022,
+      "under_routing_rate_pct": 16.67,
+      "injection_recall_pct": 100.0,
+      "latency_p50_ms": 549.257,
+      "latency_p95_ms": 2061.7,
+      "latency_p99_ms": 2700.782,
+      "blended_cost_per_1m_req_usd": 1532.73,
+      "baseline_frontier_cost_per_1m_req_usd": 6250.0,
+      "cost_reduction_pct": 75.48
+    }
+  ]
+}

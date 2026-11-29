@@ -1,0 +1,108 @@
+{
+  "seed": 42,
+  "zipf_exponent": 1.15,
+  "total_requests": 10000,
+  "num_prefixes": 250,
+  "top_buckets": [
+    {
+      "rank": 1,
+      "file": "zipf_buckets/bucket_00.json",
+      "weight": 0.331464
+    },
+    {
+      "rank": 2,
+      "file": "zipf_buckets/bucket_01.json",
+      "weight": 0.149366
+    },
+    {
+      "rank": 3,
+      "file": "zipf_buckets/bucket_02.json",
+      "weight": 0.093702
+    },
+    {
+      "rank": 4,
+      "file": "zipf_buckets/bucket_03.json",
+      "weight": 0.067308
+    },
+    {
+      "rank": 5,
+      "file": "zipf_buckets/bucket_04.json",
+      "weight": 0.052074
+    },
+    {
+      "rank": 6,
+      "file": "zipf_buckets/bucket_05.json",
+      "weight": 0.042224
+    },
+    {
+      "rank": 7,
+      "file": "zipf_buckets/bucket_06.json",
+      "weight": 0.035365
+    },
+    {
+      "rank": 8,
+      "file": "zipf_buckets/bucket_07.json",
+      "weight": 0.030331
+    },
+    {
+      "rank": 9,
+      "file": "zipf_buckets/bucket_08.json",
+      "weight": 0.026489
+    },
+    {
+      "rank": 10,
+      "file": "zipf_buckets/bucket_09.json",
+      "weight": 0.023466
+    },
+    {
+      "rank": 11,
+      "file": "zipf_buckets/bucket_10.json",
+      "weight": 0.02103
+    },
+    {
+      "rank": 12,
+      "file": "zipf_buckets/bucket_11.json",
+      "weight": 0.019027
+    },
+    {
+      "rank": 13,
+      "file": "zipf_buckets/bucket_12.json",
+      "weight": 0.017354
+    },
+    {
+      "rank": 14,
+      "file": "zipf_buckets/bucket_13.json",
+      "weight": 0.015936
+    },
+    {
+      "rank": 15,
+      "file": "zipf_buckets/bucket_14.json",
+      "weight": 0.014721
+    },
+    {
+      "rank": 16,
+      "file": "zipf_buckets/bucket_15.json",
+      "weight": 0.013668
+    },
+    {
+      "rank": 17,
+      "file": "zipf_buckets/bucket_16.json",
+      "weight": 0.012747
+    },
+    {
+      "rank": 18,
+      "file": "zipf_buckets/bucket_17.json",
+      "weight": 0.011936
+    },
+    {
+      "rank": 19,
+      "file": "zipf_buckets/bucket_18.json",
+      "weight": 0.011217
+    },
+    {
+      "rank": 20,
+      "file": "zipf_buckets/bucket_19.json",
+      "weight": 0.010574
+    }
+  ]
+}

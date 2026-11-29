@@ -1,0 +1,5 @@
+strategy,status,routing_samples,injection_samples,routing_accuracy_pct,macro_f1,under_routing_rate_pct,injection_recall_pct,latency_p50_ms,latency_p95_ms,latency_p99_ms,blended_cost_per_1m_req_usd,baseline_frontier_cost_per_1m_req_usd,cost_reduction_pct
+heuristic_only,EVALUATED,110,10,90.0,0.9022,16.67,100.0,0.02,0.044,0.054,1532.73,6250.0,75.48
+laya_local_only,EVALUATED,110,10,86.36,0.8555,0.0,0.0,502.094,1680.084,13063.075,2468.41,6250.0,60.51
+gemini_decision_1_only,SKIPPED (no GEMINI_API_KEY),0,0,,,,,,,,,,
+cascade,EVALUATED,110,10,90.0,0.9022,16.67,100.0,549.257,2061.7,2700.782,1532.73,6250.0,75.48

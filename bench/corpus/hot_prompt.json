@@ -1,0 +1,13 @@
+{
+  "model": "auto",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a concise infrastructure engineering assistant."
+    },
+    {
+      "role": "user",
+      "content": "[ctx-000] What is the capital of Japan?"
+    }
+  ]
+}

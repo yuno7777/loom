@@ -1,0 +1,17 @@
+{
+  "total_requests": 10000,
+  "ok_requests": 10000,
+  "elapsed_seconds": 57.191,
+  "rps": 174.85,
+  "client_observed_cache_hits": 7116,
+  "client_observed_cache_misses": 2884,
+  "proxy_overhead_p50_ms": 0.845,
+  "proxy_overhead_p95_ms": 18.478,
+  "proxy_overhead_p99_ms": 38.924,
+  "prometheus_cache_hits": 7116,
+  "prometheus_cache_misses": 2884,
+  "prometheus_prefix_cache_hits": 0,
+  "full_cache_hit_rate_pct": 71.16,
+  "prefix_cache_hit_rate_on_misses_pct": 0.0,
+  "total_cost_saved_usd": 2.41436
+}

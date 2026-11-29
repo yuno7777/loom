@@ -1,0 +1,8 @@
+{
+  "process": "loom-proxy",
+  "pid": 24380,
+  "requests_served": 2000000,
+  "rss_before_mb": 8.82,
+  "rss_peak_mb": 22.29,
+  "rss_after_mb": 13.02
+}
