@@ -59,6 +59,20 @@ Sending every user prompt straight to a flagship AI model (\$5/\$15 per 1M token
   </tr>
 </table>
 
+<p align="center">
+  <img src="docs/assets/loom_benchmarks_1080p.png" alt="Loom 1080p Measured Performance & Unit Economics Dashboard" width="100%"/>
+  <br/>
+  <sub><em>1080p summary of real Phase 5 benchmark artifacts (<code>bench/results/*.json</code>) and live <code>X-Loom-*</code> response headers.</em></sub>
+</p>
+
+### 📡 Live Observability (Pre-Provisioned Grafana Dashboard)
+
+<p align="center">
+  <img src="docs/assets/grafana_dashboard_1080p.png" alt="Loom Live 1080p Grafana Observability Dashboard" width="100%"/>
+  <br/>
+  <sub><em>Real 1080p capture of <code>http://127.0.0.1:3000</code> (Grafana 11 + Prometheus) scraping <code>loom-proxy:8080/metrics</code> under live cache-hit &amp; <code>429</code>/<code>502</code> failover traffic.</em></sub>
+</p>
+
 ---
 
 ## 🏗️ How It Works
