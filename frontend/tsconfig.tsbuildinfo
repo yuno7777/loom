@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/api/loomapi.ts","./src/data/benchmarks.ts","./src/views/benchmarksview.tsx","./src/views/monitoringview.tsx","./src/views/overviewview.tsx","./src/views/playgroundview.tsx"],"version":"5.9.3"}

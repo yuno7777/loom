@@ -16,6 +16,10 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
 # Generated benchmark corpus (large files)
 bench/corpus/zipf_corpus.jsonl
 bench/corpus/zipf_buckets/
