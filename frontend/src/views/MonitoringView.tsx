@@ -26,6 +26,7 @@ import {
   type ProviderEndpointHealth,
   type ProvidersHealthSnapshot,
   type ProxyHealth,
+  type ResearchStatsSnapshot,
   type UpstreamHealth,
 } from "../api/loomApi";
 
@@ -36,6 +37,7 @@ interface MonitoringViewProps {
   upstreamHealth: UpstreamHealth | null;
   metrics: ParsedPrometheusMetrics | null;
   providersHealth: ProvidersHealthSnapshot | null;
+  researchStats: ResearchStatsSnapshot | null;
   isRefreshing: boolean;
   onRefresh: () => void;
 }
@@ -98,6 +100,7 @@ export function MonitoringView({
   upstreamHealth,
   metrics,
   providersHealth,
+  researchStats,
   isRefreshing,
   onRefresh,
 }: MonitoringViewProps) {
@@ -481,6 +484,56 @@ export function MonitoringView({
           </Card>
         )}
       </Grid>
+
+      {/* Live Online Research Controllers Cockpit (LOOM-V4-002 / LOOM-V4-013) */}
+      <Card padding={5}>
+        <VStack gap={4}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <VStack gap={0.5}>
+              <Heading level={4} accessibilityLevel={2}>
+                Online research controllers (ACI · LinUCB · Lagrangian · Semantic Cache)
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Closed-loop feedback from loom-proxy → POST /v1/feedback observed live via GET /admin/research/stats.
+              </Text>
+            </VStack>
+            <Badge
+              label={researchStats ? "LIVE" : "OFFLINE"}
+              variant={researchStats ? "success" : "neutral"}
+            />
+          </HStack>
+          <MetadataList columns={4}>
+            <MetadataListItem label="ACI Conformal Risk">
+              <Text type="body" hasTabularNumbers>
+                {researchStats
+                  ? `${researchStats.aci.enabled ? "ON" : "OFF"} · α=${researchStats.aci.alpha_t.toFixed(3)} · q̂=${researchStats.aci.current_q_hat.toFixed(2)}`
+                  : "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="LinUCB Bandit">
+              <Text type="body" hasTabularNumbers>
+                {researchStats
+                  ? `${researchStats.bandit.enabled ? "ON" : "OFF"} · ${researchStats.bandit.updates_total} updates`
+                  : "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Guardrailed Semantic Cache">
+              <Text type="body" hasTabularNumbers>
+                {researchStats
+                  ? `${researchStats.semantic_cache.enabled ? "ON" : "OFF"} · ${researchStats.semantic_cache.hits} hits / ${researchStats.semantic_cache.guardrail_bypasses} guarded`
+                  : "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Lagrangian SLA Duals">
+              <Text type="body" hasTabularNumbers>
+                {researchStats?.lagrangian
+                  ? `${researchStats.lagrangian.enabled ? "ON" : "OFF"} · λc=${researchStats.lagrangian.lambda_cost.toFixed(2)} · λl=${researchStats.lagrangian.lambda_latency.toFixed(2)}`
+                  : "Standby"}
+              </Text>
+            </MetadataListItem>
+          </MetadataList>
+        </VStack>
+      </Card>
 
       {/* Live Routing Policy YAML Validator & Atomic Hot Reload (LOOM-UI-004) */}
       <Card padding={5}>

@@ -222,6 +222,49 @@ export async function fetchAdminTraces(apiKey?: string): Promise<BillingTraceEve
   return data ? data.traces : null;
 }
 
+export interface ResearchStatsSnapshot {
+  aci: {
+    enabled: boolean;
+    alpha_target: number;
+    alpha_t: number;
+    current_q_hat: number;
+    decisions_total: number;
+    escalations_total: number;
+    feedback_updates_total: number;
+    observed_under_routings: number;
+  };
+  bandit: {
+    enabled: boolean;
+    alpha: number;
+    updates_total: number;
+    arm_selections: Record<string, number>;
+  };
+  semantic_cache: {
+    enabled: boolean;
+    similarity_threshold: number;
+    lookups: number;
+    hits: number;
+    misses: number;
+    guardrail_bypasses: number;
+  };
+  lagrangian?: {
+    enabled: boolean;
+    target_cost_usd: number;
+    target_ttft_ms: number;
+    lambda_cost: number;
+    lambda_latency: number;
+    updates_total: number;
+  };
+}
+
+export async function fetchResearchStats(apiKey?: string): Promise<ResearchStatsSnapshot | null> {
+  const viaProxy = await safeJson<ResearchStatsSnapshot>("/api/proxy/admin/research/stats", {
+    headers: authHeaders(apiKey),
+  });
+  if (viaProxy) return viaProxy;
+  return safeJson<ResearchStatsSnapshot>("/api/brain/v1/research/stats");
+}
+
 export async function validatePolicyYaml(
   yaml: string,
   apiKey?: string,

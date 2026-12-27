@@ -35,6 +35,7 @@ import {
   fetchPrometheusMetrics,
   fetchProvidersHealth,
   fetchProxyHealth,
+  fetchResearchStats,
   fetchUpstreamHealth,
   type AdminPolicySnapshot,
   type BillingTraceEvent,
@@ -42,6 +43,7 @@ import {
   type ParsedPrometheusMetrics,
   type ProvidersHealthSnapshot,
   type ProxyHealth,
+  type ResearchStatsSnapshot,
   type UpstreamHealth,
 } from "./api/loomApi";
 
@@ -96,6 +98,7 @@ export default function App() {
   const [policySnapshot, setPolicySnapshot] = useState<AdminPolicySnapshot | null>(null);
   const [providersHealth, setProvidersHealth] = useState<ProvidersHealthSnapshot | null>(null);
   const [adminTraces, setAdminTraces] = useState<BillingTraceEvent[] | null>(null);
+  const [researchStats, setResearchStats] = useState<ResearchStatsSnapshot | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const handleApiKeyChange = (val: string) => {
@@ -113,7 +116,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     setIsRefreshing(true);
-    const [p, b, u, m, pol, prov, tr] = await Promise.all([
+    const [p, b, u, m, pol, prov, tr, rs] = await Promise.all([
       fetchProxyHealth(),
       fetchBrainHealth(),
       fetchUpstreamHealth(),
@@ -121,6 +124,7 @@ export default function App() {
       fetchAdminPolicy(apiKey),
       fetchProvidersHealth(apiKey),
       fetchAdminTraces(apiKey),
+      fetchResearchStats(apiKey),
     ]);
     setProxyHealth(p);
     setBrainHealth(b);
@@ -129,6 +133,7 @@ export default function App() {
     setPolicySnapshot(pol);
     setProvidersHealth(prov);
     setAdminTraces(tr);
+    setResearchStats(rs);
     setIsRefreshing(false);
   }, [apiKey]);
 
@@ -343,6 +348,7 @@ export default function App() {
                   upstreamHealth={upstreamHealth}
                   metrics={metrics}
                   providersHealth={providersHealth}
+                  researchStats={researchStats}
                   isRefreshing={isRefreshing}
                   onRefresh={() => void refreshAll()}
                 />

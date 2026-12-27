@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
   id-token: write
   attestations: write
 
@@ -21,6 +22,8 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
     steps:
@@ -39,7 +42,11 @@ jobs:
           tar -czf "dist/${ARCHIVE}" \
             -C "target/${{ matrix.target }}/release" \
             loom-proxy mock-upstream
-          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
       - name: Generate CycloneDX 1.5 SBOM
         run: python3 scripts/generate_sbom.py -o "dist/loom-${{ matrix.target }}.cdx.json"
       - name: Attest build provenance
@@ -52,8 +59,70 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist/*
 
+  build-sdk:
+    name: Build Standalone loom-sdk Wheel & Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build wheel and sdist
+        run: |
+          uv build --out-dir dist-sdk sdk/
+          (cd dist-sdk && sha256sum * > loom-sdk.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-loom-sdk
+          path: dist-sdk/*
+
+  publish-containers:
+    name: Build & Publish GHCR Images (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: loom-proxy
+            context: .
+            dockerfile: rust/loom-proxy/Dockerfile
+          - component: loom-brain
+            context: .
+            dockerfile: python/Dockerfile
+          - component: loom-console
+            context: frontend
+            dockerfile: frontend/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.component }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+      - name: Build and optionally push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   publish-release:
-    needs: build-binaries
+    needs: [build-binaries, build-sdk, publish-containers]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -66,3 +135,17 @@ jobs:
         with:
           generate_release_notes: true
           files: artifacts/*
+
+  publish-pypi:
+    needs: [build-sdk, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-loom-sdk
+          path: dist-sdk
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-sdk/

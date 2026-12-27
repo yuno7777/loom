@@ -57,7 +57,7 @@ class DecideResponse(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    """Online feedback payload for ACI risk control and LinUCB contextual bandit updates."""
+    """Online feedback payload for ACI risk control, LinUCB bandit, and Lagrangian dual updates."""
 
     prompt: str = Field(min_length=1)
     chosen_tier: TierName
@@ -66,6 +66,8 @@ class FeedbackRequest(BaseModel):
     probabilities: dict[str, float] | None = None
     cancelled: bool = False
     retried: bool = False
+    observed_cost_usd: float | None = Field(default=None, ge=0.0)
+    observed_ttft_ms: float | None = Field(default=None, ge=0.0)
 
 
 class FeedbackResponse(BaseModel):
