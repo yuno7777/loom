@@ -211,7 +211,7 @@ export default function App() {
           header={
             <SideNavHeading
               heading="Loom"
-              subheading="Inference Gateway v0.2"
+              subheading="Inference Gateway v0.3"
               icon={<NavIcon icon={<Icon icon={ServerStackIcon} size="sm" />} />}
               headingHref="?tab=overview"
             />

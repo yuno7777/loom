@@ -13,27 +13,41 @@ Loom sits in front of cloud and self-hosted LLM endpoints as a drop-in OpenAI-co
 
 ---
 
-## Key Capabilities (v0.2.0)
+## Key Capabilities (v0.3.0)
 
-- **Hardened Rust Data Plane (`rust/loom-proxy`, 9.1 MB stripped LTO binary, ~19 MB RSS):**
+- **Hardened Rust Data Plane (`rust/loom-proxy`, 9.1 MB stripped LTO binary, ~19 MB RSS, 148 MB container):**
   - Lock-free `AtomicU64` sliding-window circuit breakers with drop-safe half-open probe guards, token-bucket `RetryBudget` anti-retry-storm protection, opt-in budget-bounded hedged requests (`hedge_after_ms`), graceful `SIGTERM` draining (`/readyz`), body-size (413) & concurrency (503) admission control, and zero-downtime `ArcSwap` YAML hot reload (`POST /admin/reload`, `SIGHUP`).
   - Streaming-safe SSE pass-through preserving multi-byte UTF-8, `tool_calls`, mid-stream error detection, slow-consumer timeouts, and tenant-scoped `X-Loom-Session-Id` cancellation (`499`).
+  - **Embedded 12.6 KB Distilled INT8 Neural Student (`LOOM_EMBEDDED_ROUTER=true`):** Zero-Python-hop multilingual 2-layer INT8 MLP (`student_weights.json`, 96.67% OOD accuracy, bit-exact FNV-1a Python↔Rust parity) compiled directly into `loom-proxy`.
 - **Multi-Provider & Enterprise Cloud Adapters:**
   - Native adapters for OpenAI-compatible APIs (OpenAI, Groq, vLLM, SGLang, Ollama, llama.cpp), Anthropic `/v1/messages`, Google Gemini, **Azure OpenAI** (`api-key`), **AWS Bedrock Converse API** (pure-Rust SigV4 signer), and **Google Vertex AI** (OAuth Bearer).
   - Power-of-Two-Choices (P2C) + EWMA TTFT load balancing, capability & context-window enforcement, active vLLM/SGLang/Ollama GPU saturation probing, and isolated per-provider HTTP/2 pools.
 - **Two-Tier L1/L2 Caching & KV-Cache Efficiency:**
   - In-process L1 TinyLFU (`moka`) + 1-RTT pipelined LZ4-compressed Redis L2 with full parameter/tenant/epoch cache-key isolation, 64-way `SingleFlightGroup` coalescing (`COALESCED`), hierarchical multi-turn prefix caching, provider-native prompt caching (`cache_control: ephemeral` / `prompt_cache_key` / `cachedContent`), bounded-load HRW consistent-hash KV affinity, and instant O(1) per-tenant cache purge (`POST /admin/cache/purge`).
-- **Fast-First Calibrated Routing & Edge Safety (`python/loom_brain` + optional embedded Rust router):**
-  - Sub-millisecond INT8 quantized Stage-1 router (**95.33% OOD accuracy**, **0.0% severe under-routing**, **0.89–1.73 ms CPU p95**) with temperature-scaled conformal escalation, optional Laya 421M / `gemini-decision-1` escalation, shadow evaluation, multi-turn trajectory hysteresis, and zero-hop embedded Rust mode (`LOOM_EMBEDDED_ROUTER=true`).
+- **Fast-First Calibrated Routing, Online Controllers & Edge Safety (`python/loom_brain`, 389 MB lean CPU container):**
+  - Sub-millisecond INT8 quantized Stage-1 router (**95.33% OOD accuracy**, **0.0% severe under-routing**, **0.89–1.73 ms CPU p95**) with temperature-scaled conformal escalation, optional Laya 421M / `gemini-decision-1` escalation, shadow evaluation, and multi-turn trajectory hysteresis.
+  - **Opt-In Online Research Controllers:** Adaptive Conformal Inference (`LOOM_ENABLE_ACI=true`), Online LinUCB Contextual Bandit (`LOOM_ENABLE_BANDIT=true`), and `GuardrailedSemanticCache` (`LOOM_ENABLE_SEMANTIC_CACHE=true`), updated live via `POST /v1/feedback` and inspected via `GET /v1/research/stats`.
   - Multilingual/obfuscated prompt-injection defense (**100.0% recall**, **0.0% benign FPR**), degraded-mode `balanced_prod` Rust edge guard, optional egress PII/secret redaction, and indirect `role="tool"` injection quarantine.
 - **Security, FinOps & Governance:**
   - Constant-time API key auth (`LOOM_AUTH_MODE=required`) with rotation/revocation/audit log, strict SSRF protection, optional cache-header privacy mode, custom CA/mTLS, internal `X-Loom-Internal-Token` proxy↔brain auth, optional Redis cross-replica sync (`LOOM_DISTRIBUTED_SYNC=true`), 5-component Cost Ledger, per-tenant budgets & RPM/TPM rate limits, immutable JSONL billing sink, and Unit-Economics Break-Even Analyzer (`python -m loom_eval.economics`).
-- **Lightweight SDK, Live Astryx Console & Cloud-Native Ops:**
+- **Lightweight SDK, Live Astryx Console (76.6 MB container) & Cloud-Native Ops:**
   - Standalone zero-ML `loom-sdk` (`sdk/pyproject.toml`, only `httpx` + `pydantic`), zero-dependency JS/TS OpenAI SDK guide ([docs/JS_TS_INTEGRATION.md](docs/JS_TS_INTEGRATION.md)), live React 19 + Astryx Operations Console with Dry-Run routing cost explainability & YAML policy validator, Kubernetes Helm chart ([deploy/helm/loom/](deploy/helm/loom/)), Prometheus SLO alerts, CycloneDX 1.5 SBOM generator, SRE Runbooks ([docs/RUNBOOKS.md](docs/RUNBOOKS.md)), and automated DR failover drill ([scripts/dr_drill.py](scripts/dr_drill.py)).
 
 ---
 
-## Verified v0.2.0 Benchmarks (4-vCPU Linux Cloud VM, Zero Paid APIs)
+## Operations Console (Live Astryx + React 19 UI)
+
+| Overview (Live Telemetry + Policy) | Routing Playground (Dry-Run + Live SSE) |
+|---|---|
+| ![Overview](docs/assets/screenshots/overview.png) | ![Playground](docs/assets/screenshots/playground.png) |
+
+| Benchmarks & Evaluation | Monitoring & Governance (Provider Pool + YAML Validator) |
+|---|---|
+| ![Benchmarks](docs/assets/screenshots/benchmarks.png) | ![Monitoring](docs/assets/screenshots/monitoring.png) |
+
+---
+
+## Verified Benchmarks (4-vCPU Linux Cloud VM, Zero Paid APIs)
 
 All measurements below were captured on a 4-vCPU x86\_64 Linux VM (15.6 GiB RAM, CPU-only, `redis:7-alpine`, compiled Go keep-alive loadgen `bench/loadgen`, release LTO binaries) and saved verbatim in `bench/results/`:
 
@@ -55,7 +69,7 @@ All measurements below were captured on a 4-vCPU x86\_64 Linux VM (15.6 GiB RAM,
 |---|---:|---:|---:|---:|---:|---:|
 | `heuristic` | 79.3% `[72.7%, 86.0%]` | 34.0% | 0.807 | 0.81657 | 100.0% / 0.0% | 0.53 ms |
 | `fast_stage1_int8` (Default) | **95.3% `[91.3%, 98.7%]`** | **0.0%** | **0.920** | **0.81907** | **100.0% / 0.0%** | **0.97 ms** |
-| `distilled_int8_student` (M8 Research, 12.6 KB) | **96.7%** | — | — | — | — | **0.70 ms** |
+| `embedded_rust_int8_student` (12.6 KB) | **96.7%** | — | — | — | Stage-0 edge guard | **0.85 ms** (Py) / **<0.05 ms** (Rust) |
 
 ---
 
@@ -78,10 +92,10 @@ PYTHONPATH=python uv run --no-project --with fastapi --with uvicorn --with pydan
 (cd frontend && npm ci && npm run dev)
 ```
 
-Or launch the full container stack (with Prometheus + Grafana):
+Or launch the full containerized stack (with the Operations Console on `:8088`, Prometheus on `:9090`, and Grafana on `:3000`):
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml --profile console up -d --build
 ```
 
 ### Lightweight Python SDK (`sdk/`)
@@ -99,13 +113,12 @@ with LoomClient("http://127.0.0.1:8080") as client:
 ## Verification & Research Commands
 
 ```bash
-# Rust lint & 78 unit + integration tests
+# Rust lint & 79 unit + integration tests (including Python<->Rust INT8 student parity)
 cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
-# Python lint, 45 tests, OOD CI gate, break-even economics, and M8 research frontier
-PYTHONPATH=python uv run --no-project --with pytest --with pytest-asyncio --with fastapi --with pydantic --with httpx --with respx --with numpy --with tabulate --with pyyaml --with ruff bash -lc '
-  ruff check python scripts/generate_sbom.py scripts/dr_drill.py &&
-  pytest -v -m "not slow_download" python/tests &&
+# Python lint, 47 tests, OOD CI gate, break-even economics, and M8 research frontier
+(cd python && uv sync --frozen && uv run ruff check . && uv run pytest -v -m "not slow_download")
+PYTHONPATH=python uv run --no-project --with pydantic --with numpy --with pyyaml --with tabulate bash -lc '
   python -m loom_eval.ci_gate &&
   python -m loom_eval.economics &&
   python -m loom_eval.research.run_all
@@ -116,7 +129,7 @@ python3 scripts/dr_drill.py
 python3 scripts/generate_sbom.py -o sbom.cdx.json
 
 # Operations Console build & Astryx doctor
-(cd frontend && npm run build && npx @astryxdesign/cli@0.7.17 doctor)
+(cd frontend && npm run build && npx astryx doctor)
 ```
 
 ---

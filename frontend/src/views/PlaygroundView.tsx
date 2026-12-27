@@ -206,9 +206,29 @@ export function PlaygroundView({ apiKey, liveTraces, onRefreshTraces }: Playgrou
   }));
 
   const displayedTraces =
-    localTraces.length > 0 || serverTraceRows.length > 0
-      ? [...localTraces, ...serverTraceRows].slice(0, 20)
-      : INITIAL_TRACE_HISTORY;
+    serverTraceRows.length > 0
+      ? serverTraceRows.slice(0, 20)
+      : localTraces.length > 0
+        ? localTraces.slice(0, 20)
+        : INITIAL_TRACE_HISTORY;
+
+  const settledTrace =
+    result.isLive && result.costStatus === "pending" && liveTraces && liveTraces.length > 0
+      ? liveTraces.find(
+          (t) =>
+            t.tier === result.tier &&
+            t.model === result.model &&
+            t.status_code === result.status,
+        ) ?? liveTraces[0]
+      : null;
+
+  const displayActualCostUsd = settledTrace
+    ? settledTrace.actual_upstream_usd.toFixed(6)
+    : result.actualCostUsd;
+  const displayCostSavedUsd = settledTrace
+    ? settledTrace.net_saved_usd.toFixed(6)
+    : result.costSavedUsd;
+  const displayCostStatus = settledTrace ? "final" : result.costStatus;
 
   const isTracesLive = localTraces.length > 0 || serverTraceRows.length > 0;
 
@@ -227,7 +247,7 @@ export function PlaygroundView({ apiKey, liveTraces, onRefreshTraces }: Playgrou
     {
       key: "tier",
       header: "Tier",
-      width: pixel(180),
+      width: pixel(260),
       renderCell: (r) => (
         <HStack gap={2} vAlign="center">
           <Text type="code" weight="medium">
@@ -542,7 +562,7 @@ export function PlaygroundView({ apiKey, liveTraces, onRefreshTraces }: Playgrou
               </MetadataListItem>
               <MetadataListItem label="Actual Spend / Saved">
                 <Text type="body" weight="semibold" hasTabularNumbers>
-                  ${result.actualCostUsd} / ${result.costSavedUsd} ({result.costStatus})
+                  ${displayActualCostUsd} / ${displayCostSavedUsd} ({displayCostStatus})
                 </Text>
               </MetadataListItem>
               <MetadataListItem label="Resolved Model">

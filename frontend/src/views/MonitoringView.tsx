@@ -56,32 +56,36 @@ const SAMPLE_POLICY_YAML = `version: "2.0"
 baseline_tier: frontier_reasoning
 cascade:
   local_confidence_threshold: 0.85
+  block_on_prompt_injection: true
   injection_probability_threshold: 0.70
-  brain_timeout_ms: 800
+  degraded_security_mode: balanced_prod
+  brain_timeout_ms: 5000
   safe_default_tier: local_medium
 cache:
   enabled: true
-  ttl_seconds: 300
-  prefix_depth: 4
+  ttl_seconds: 3600
+  prefix_window_messages: 4
+  bypass_header: X-Loom-Cache-Bypass
 circuit_breaker:
   failure_threshold: 5
   recovery_timeout_ms: 15000
+  half_open_max_probes: 2
 tiers:
   local_small:
     model_id: loom-local-small-8b
-    upstream_url: http://127.0.0.1:8081/v1/chat/completions
+    upstream_url: http://mock-upstream:8081/v1/chat/completions
     input_cost_per_1m_usd: 0.05
     output_cost_per_1m_usd: 0.10
     failover_chain: ["local_medium", "frontier_reasoning"]
   local_medium:
     model_id: loom-local-medium-32b
-    upstream_url: http://127.0.0.1:8081/v1/chat/completions
+    upstream_url: http://mock-upstream:8081/v1/chat/completions
     input_cost_per_1m_usd: 0.25
     output_cost_per_1m_usd: 0.60
     failover_chain: ["frontier_reasoning", "local_small"]
   frontier_reasoning:
     model_id: loom-frontier-reasoning
-    upstream_url: http://127.0.0.1:8081/v1/chat/completions
+    upstream_url: http://mock-upstream:8081/v1/chat/completions
     input_cost_per_1m_usd: 5.00
     output_cost_per_1m_usd: 15.00
     failover_chain: ["local_medium"]
@@ -174,7 +178,7 @@ export function MonitoringView({
     {
       key: "tier",
       header: "Tier",
-      width: pixel(155),
+      width: pixel(200),
       renderCell: (r) => <Text type="code">{r.tier}</Text>,
     },
     { key: "provider", header: "Provider", width: pixel(115) },
@@ -277,7 +281,7 @@ export function MonitoringView({
           <VStack gap={1.5}>
             <HStack hAlign="between" vAlign="center">
               <Text type="supporting" color="secondary">
-                Cache analytics (L1 / L2 / Prefix)
+                Cache hit rate
               </Text>
               <Badge label={isLive ? "LIVE" : "OFFLINE"} variant={isLive ? "success" : "neutral"} />
             </HStack>
