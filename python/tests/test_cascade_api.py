@@ -167,3 +167,42 @@ def test_test_hooks_disabled_by_default() -> None:
     data = resp.json()
     assert data["decision_source"] == "laya_local"
     assert data["escalated"] is False
+
+
+def test_internal_auth_token_and_traceparent_propagation() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.95),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+        internal_auth_token="super-secret-internal-token",
+    )
+    client = TestClient(app)
+
+    # Missing token -> 401
+    resp_unauth = client.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp_unauth.status_code == 401
+
+    # Wrong token -> 401
+    resp_wrong = client.post(
+        "/v1/decide",
+        headers={"X-Loom-Internal-Token": "wrong-token"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp_wrong.status_code == 401
+
+    # Valid token + incoming W3C traceparent -> 200 + echoed traceparent
+    tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    resp_ok = client.post(
+        "/v1/decide",
+        headers={
+            "X-Loom-Internal-Token": "super-secret-internal-token",
+            "traceparent": tp,
+        },
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.headers.get("traceparent") == tp
+

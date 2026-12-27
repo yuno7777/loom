@@ -4,7 +4,8 @@ cascade:
   brain_timeout_ms: 5000
   safe_default_tier: "local_medium"
   block_on_prompt_injection: true
-  injection_probability_threshold: 0.80
+  injection_probability_threshold: 0.70
+  degraded_security_mode: "balanced_prod"
 
 cache:
   enabled: true

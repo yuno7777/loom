@@ -564,7 +564,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Circuit breaker health, session cancellation registry, and rate-limit buckets are process-local only; when running N loom-proxy replicas behind a load balancer, a superseding request hitting replica B fails to cancel an active stream on replica A, and each replica independently discovers upstream outages.",
       "evidence": [
         "rust/loom-proxy/src/cancel.rs:6-9",
@@ -962,7 +962,7 @@
       "priority": "P2",
       "kind": "confirmed_defect",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "All 3 Dockerfiles run as root with unpinned floating tags and no .dockerignore; frontend npm audit reports 4 high-severity vulnerabilities (domutils <=4.0.2 via @astryxdesign/cli); CI lacks cargo-audit/cargo-deny, pip-audit, and SBOM generation.",
       "evidence": [
         "rust/loom-proxy/Dockerfile:1-15, rust/mock-upstream/Dockerfile:1-15, python/Dockerfile:1-21",
@@ -2891,7 +2891,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "JavaScript/TypeScript developers lack documented integration patterns for using Loom with the official `openai` npm SDK and parsing `X-Loom-*` receipt headers.",
       "evidence": [
         "README.md:128-134 (Python SDK only)"
@@ -3024,7 +3024,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Only local Docker Compose exists; production operators lack Kubernetes manifests for independently scaling Rust data plane vs. Python/GPU control plane, configuring HPAs, PDBs, resource limits, ExternalSecrets, or Redis Sentinel/Cluster HA.",
       "evidence": [
         "deploy/docker-compose.yml:1-109",
@@ -3069,7 +3069,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "No Prometheus alerting rules, no SLO burn-rate definitions, no automated GitHub release workflow (multi-arch binaries/images, Cosign signatures, SBOMs), and future label additions risk metric cardinality blowup.",
       "evidence": [
         "deploy/prometheus/prometheus.yml:1-10",
@@ -3157,7 +3157,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Repository has blank GitHub description, zero topics, no CONTRIBUTING.md, no root SECURITY.md (responsible disclosure), no CHANGELOG.md, and no issue/PR templates.",
       "evidence": [
         "gh repo view yuno7777/loom -> description: \"\", issues: 0, PRs: 0",
@@ -3590,7 +3590,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "All internal hops (loom-proxy -> loom_brain, loom-proxy -> Redis, and loom-proxy ingress) run plaintext HTTP/RESP with zero service-to-service authentication; redis crate lacks TLS features in Cargo.toml.",
       "evidence": [
         "rust/loom-proxy/Cargo.toml:14 (redis features omit tls-rustls)",
@@ -3850,7 +3850,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Enterprise teams governed by VPC/SOC2/HIPAA contracts typically consume frontier models via Azure OpenAI, AWS Bedrock, or Vertex AI rather than direct consumer API keys.",
       "evidence": [
         "configs/routing_policy.yaml:20-38",
@@ -4107,7 +4107,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M7",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "docs/DEPLOYMENT.md covers initial boot only; operators lack concrete runbooks and repeatable failure drills for Redis crashes, loom_brain OOMs, correlated provider outages, bad hot-config rollbacks, and secret compromises.",
       "evidence": [
         "docs/DEPLOYMENT.md:1-78"

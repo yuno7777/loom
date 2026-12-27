@@ -84,3 +84,27 @@ jobs:
           enable-cache: true
       - name: Run zero-key OOD routing, multilingual safety, and Pareto AUQCC gate
         run: PYTHONPATH=python uv run --no-project --with pydantic --with numpy --with pyyaml --with tabulate python -m loom_eval.ci_gate
+
+  supply-chain-security:
+    name: Supply-Chain Security & CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate and validate CycloneDX 1.5 SBOM
+        run: |
+          python3 scripts/generate_sbom.py -o sbom.cdx.json
+          python3 -c 'import json; d=json.load(open("sbom.cdx.json")); assert d["bomFormat"]=="CycloneDX" and len(d["components"]) > 20'
+      - name: Verify non-root USER in all production Dockerfiles
+        run: |
+          for df in rust/loom-proxy/Dockerfile rust/mock-upstream/Dockerfile python/Dockerfile python/Dockerfile.gpu; do
+            grep -q "^USER loom:loom" "$df"
+          done
+          grep -q "nginx-unprivileged" frontend/Dockerfile
+      - name: Audit frontend dependencies (high/critical)
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loom-cyclonedx-sbom
+          path: sbom.cdx.json
+

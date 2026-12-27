@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -35,11 +36,20 @@ def _ensure_traceparent(incoming: str | None) -> str:
     return f"00-{trace_id}-{span_id}-01"
 
 
+def _verify_internal_token(request: Request, expected: str | None) -> None:
+    if not expected:
+        return
+    supplied = request.headers.get("x-loom-internal-token", "")
+    if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid or missing internal service token")
+
+
 def create_app(
     laya_engine: LayaEngine | None = None,
     gemini_engine: GeminiDecisionEngine | None = None,
     preload_laya: bool = True,
     routing_mode: str | None = None,
+    internal_auth_token: str | None = None,
 ) -> FastAPI:
     cfg = load_unified_cascade_config()
     laya_inst = laya_engine or LayaEngine()
@@ -53,6 +63,11 @@ def create_app(
         fast_router=fast_router,
         routing_mode=routing_mode,
         config=cfg,
+    )
+    expected_internal_token = (
+        internal_auth_token
+        if internal_auth_token is not None
+        else (os.getenv("LOOM_INTERNAL_AUTH_TOKEN", "").strip() or None)
     )
 
     preload_task: asyncio.Task[None] | None = None
@@ -116,7 +131,8 @@ def create_app(
         return response
 
     @app.post("/v1/decide", response_model=DecideResponse)
-    async def decide(req: DecideRequest) -> DecideResponse:
+    async def decide(req: DecideRequest, request: Request) -> DecideResponse:
+        _verify_internal_token(request, expected_internal_token)
         return await app.state.cascade.decide(req)
 
     @app.get("/healthz")

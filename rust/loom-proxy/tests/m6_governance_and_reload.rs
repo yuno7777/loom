@@ -348,6 +348,8 @@ async fn test_egress_redaction_tool_quarantine_and_admin_observability() {
         embedded_router: false,
         egress_redaction_enabled: true,
         billing_jsonl_path: Some(tmp_jsonl.to_string_lossy().to_string()),
+        internal_auth_token: None,
+        distributed_sync_enabled: false,
         auth: AuthConfig::disabled_local(),
         cors_allowed_origins: vec![],
         max_body_bytes: 4 * 1024 * 1024,

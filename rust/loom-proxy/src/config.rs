@@ -31,6 +31,12 @@ pub enum ProviderKind {
     OpenAICompat,
     Anthropic,
     Gemini,
+    #[serde(alias = "azure", alias = "azure_openai")]
+    AzureOpenAI,
+    #[serde(alias = "aws_bedrock", alias = "bedrock")]
+    Bedrock,
+    #[serde(alias = "vertex", alias = "vertex_ai")]
+    VertexAI,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -46,6 +52,22 @@ pub struct ProviderConfig {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub pool_max_idle_per_host: Option<usize>,
+    /// Azure OpenAI API version (e.g., `2024-10-21`)
+    #[serde(default)]
+    pub api_version: Option<String>,
+    /// Cloud region for AWS Bedrock or Google Vertex AI (e.g., `us-east-1`, `us-central1`)
+    #[serde(default)]
+    pub region: Option<String>,
+    /// AWS Bedrock credentials env var names (default `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`)
+    #[serde(default)]
+    pub aws_access_key_env: Option<String>,
+    #[serde(default)]
+    pub aws_secret_key_env: Option<String>,
+    #[serde(default)]
+    pub aws_session_token_env: Option<String>,
+    /// GCP project ID for Vertex AI publisher endpoints
+    #[serde(default)]
+    pub gcp_project: Option<String>,
 }
 
 fn default_weight() -> f64 {
@@ -612,6 +634,8 @@ pub struct ProxyConfig {
     pub embedded_router: bool,
     pub egress_redaction_enabled: bool,
     pub billing_jsonl_path: Option<String>,
+    pub internal_auth_token: Option<String>,
+    pub distributed_sync_enabled: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
@@ -654,6 +678,13 @@ impl ProxyConfig {
         let billing_jsonl_path = std::env::var("LOOM_BILLING_JSONL_PATH")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let internal_auth_token = std::env::var("LOOM_INTERNAL_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let distributed_sync_enabled = std::env::var("LOOM_DISTRIBUTED_SYNC")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let hide_cache_headers = std::env::var("LOOM_HIDE_CACHE_HEADERS")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -703,6 +734,8 @@ impl ProxyConfig {
             embedded_router,
             egress_redaction_enabled,
             billing_jsonl_path,
+            internal_auth_token,
+            distributed_sync_enabled,
             auth,
             cors_allowed_origins,
             max_body_bytes,

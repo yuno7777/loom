@@ -1459,6 +1459,12 @@ async fn test_m2_anthropic_gemini_adapters_and_models_embeddings() {
             api_key_file: None,
             headers: Default::default(),
             pool_max_idle_per_host: Some(16),
+            api_version: None,
+            region: None,
+            aws_access_key_env: None,
+            aws_secret_key_env: None,
+            aws_session_token_env: None,
+            gcp_project: None,
         },
     );
     policy.providers.insert(
@@ -1470,6 +1476,12 @@ async fn test_m2_anthropic_gemini_adapters_and_models_embeddings() {
             api_key_file: None,
             headers: Default::default(),
             pool_max_idle_per_host: Some(16),
+            api_version: None,
+            region: None,
+            aws_access_key_env: None,
+            aws_secret_key_env: None,
+            aws_session_token_env: None,
+            gcp_project: None,
         },
     );
     {

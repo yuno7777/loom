@@ -5,6 +5,7 @@ pub mod cancel;
 pub mod circuit_breaker;
 pub mod config;
 pub mod cost;
+pub mod distributed;
 pub mod edge_guard;
 pub mod egress;
 pub mod engine_probe;
@@ -14,7 +15,9 @@ pub mod providers;
 pub mod proxy;
 pub mod router_client;
 pub mod security;
+pub mod sigv4;
 pub mod sse;
+pub mod tls;
 pub mod tokenizer;
 pub mod types;
 

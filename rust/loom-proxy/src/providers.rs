@@ -340,7 +340,7 @@ impl EndpointRuntime {
     }
 }
 
-/// Isolated provider entry with dedicated HTTP client pool (LOOM-RUST-014, LOOM-PROVIDER-001).
+/// Isolated provider entry with dedicated HTTP client pool (LOOM-RUST-014, LOOM-PROVIDER-001, LOOM-PROVIDER-009).
 pub struct ResolvedProvider {
     pub name: String,
     pub kind: ProviderKind,
@@ -348,6 +348,12 @@ pub struct ResolvedProvider {
     pub api_key: Option<SecretString>,
     pub extra_headers: HashMap<String, String>,
     pub http: reqwest::Client,
+    pub api_version: Option<String>,
+    pub region: Option<String>,
+    pub gcp_project: Option<String>,
+    pub aws_access_key: Option<SecretString>,
+    pub aws_secret_key: Option<SecretString>,
+    pub aws_session_token: Option<SecretString>,
 }
 
 pub struct ProviderRegistry {
@@ -359,6 +365,7 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     pub fn from_policy(policy: &RoutingPolicy, allow_private_upstreams: bool) -> Self {
         let mut providers = HashMap::new();
+        let tls_cfg = crate::tls::TlsClientConfig::from_env();
 
         for (name, pcfg) in &policy.providers {
             if let Err(e) = validate_upstream_url(&pcfg.base_url, allow_private_upstreams) {
@@ -366,7 +373,28 @@ impl ProviderRegistry {
                 continue;
             }
             let api_key = resolve_provider_secret(pcfg);
-            let client = build_isolated_provider_client(policy, pcfg);
+            let aws_access_key = resolve_env_secret(pcfg.aws_access_key_env.as_deref().or(
+                if pcfg.kind == ProviderKind::Bedrock {
+                    Some("AWS_ACCESS_KEY_ID")
+                } else {
+                    None
+                },
+            ));
+            let aws_secret_key = resolve_env_secret(pcfg.aws_secret_key_env.as_deref().or(
+                if pcfg.kind == ProviderKind::Bedrock {
+                    Some("AWS_SECRET_ACCESS_KEY")
+                } else {
+                    None
+                },
+            ));
+            let aws_session_token = resolve_env_secret(pcfg.aws_session_token_env.as_deref().or(
+                if pcfg.kind == ProviderKind::Bedrock {
+                    Some("AWS_SESSION_TOKEN")
+                } else {
+                    None
+                },
+            ));
+            let client = build_isolated_provider_client(policy, pcfg, &tls_cfg);
             providers.insert(
                 name.clone(),
                 Arc::new(ResolvedProvider {
@@ -376,20 +404,29 @@ impl ProviderRegistry {
                     api_key,
                     extra_headers: pcfg.headers.clone(),
                     http: client,
+                    api_version: pcfg.api_version.clone(),
+                    region: pcfg.region.clone(),
+                    gcp_project: pcfg.gcp_project.clone(),
+                    aws_access_key,
+                    aws_secret_key,
+                    aws_session_token,
                 }),
             );
         }
 
         // Ensure implicit default mock/openai-compat provider exists for v1 configs
         if !providers.contains_key("default") {
-            let client = reqwest::Client::builder()
+            let base_builder = reqwest::Client::builder()
                 .pool_max_idle_per_host(256)
                 .pool_idle_timeout(Duration::from_secs(policy.timeouts.pool_idle_timeout_secs))
                 .tcp_keepalive(Duration::from_secs(policy.timeouts.tcp_keepalive_secs))
                 .connect_timeout(Duration::from_millis(policy.timeouts.connect_timeout_ms))
-                .tcp_nodelay(true)
-                .build()
-                .expect("default provider http client");
+                .tcp_nodelay(true);
+            let builder = tls_cfg.apply_to_builder(base_builder).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Falling back to default TLS client builder");
+                reqwest::Client::builder().tcp_nodelay(true)
+            });
+            let client = builder.build().expect("default provider http client");
             providers.insert(
                 "default".to_string(),
                 Arc::new(ResolvedProvider {
@@ -399,6 +436,12 @@ impl ProviderRegistry {
                     api_key: None,
                     extra_headers: HashMap::new(),
                     http: client,
+                    api_version: None,
+                    region: None,
+                    gcp_project: None,
+                    aws_access_key: None,
+                    aws_secret_key: None,
+                    aws_session_token: None,
                 }),
             );
         }
@@ -432,7 +475,16 @@ impl ProviderRegistry {
                 let url = if tcfg.upstream_url.is_empty() {
                     providers
                         .get(&pname)
-                        .map(|p| default_chat_url(p.kind, &p.base_url, &tcfg.model_id))
+                        .map(|p| {
+                            default_chat_url_for_provider(
+                                p.kind,
+                                &p.base_url,
+                                &tcfg.model_id,
+                                p.api_version.as_deref(),
+                                p.region.as_deref(),
+                                p.gcp_project.as_deref(),
+                            )
+                        })
                         .unwrap_or_default()
                 } else {
                     tcfg.upstream_url.clone()
@@ -576,6 +628,17 @@ fn hrw_consistent_score(prefix_hash: u64, endpoint_url: &str) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+fn resolve_env_secret(env_var: Option<&str>) -> Option<SecretString> {
+    let var = env_var?;
+    let val = std::env::var(var).ok()?;
+    let trimmed = val.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(SecretString::new(trimmed))
+    }
+}
+
 fn resolve_provider_secret(pcfg: &ProviderConfig) -> Option<SecretString> {
     if let Some(ref file_path) = pcfg.api_key_file {
         if let Ok(contents) = std::fs::read_to_string(file_path) {
@@ -599,19 +662,34 @@ fn resolve_provider_secret(pcfg: &ProviderConfig) -> Option<SecretString> {
 fn build_isolated_provider_client(
     policy: &RoutingPolicy,
     pcfg: &ProviderConfig,
+    tls_cfg: &crate::tls::TlsClientConfig,
 ) -> reqwest::Client {
-    reqwest::Client::builder()
+    let base = reqwest::Client::builder()
         .pool_max_idle_per_host(pcfg.pool_max_idle_per_host.unwrap_or(128))
         .pool_idle_timeout(Duration::from_secs(policy.timeouts.pool_idle_timeout_secs))
         .tcp_keepalive(Duration::from_secs(policy.timeouts.tcp_keepalive_secs))
         .connect_timeout(Duration::from_millis(policy.timeouts.connect_timeout_ms))
         .http2_adaptive_window(true)
-        .tcp_nodelay(true)
-        .build()
-        .expect("isolated provider http client")
+        .tcp_nodelay(true);
+    let builder = tls_cfg.apply_to_builder(base).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "Falling back to default TLS client builder");
+        reqwest::Client::builder().tcp_nodelay(true)
+    });
+    builder.build().expect("isolated provider http client")
 }
 
 pub fn default_chat_url(kind: ProviderKind, base_url: &str, model_id: &str) -> String {
+    default_chat_url_for_provider(kind, base_url, model_id, None, None, None)
+}
+
+pub fn default_chat_url_for_provider(
+    kind: ProviderKind,
+    base_url: &str,
+    model_id: &str,
+    api_version: Option<&str>,
+    region: Option<&str>,
+    gcp_project: Option<&str>,
+) -> String {
     let base = base_url.trim_end_matches('/');
     match kind {
         ProviderKind::Mock | ProviderKind::OpenAICompat => {
@@ -631,7 +709,131 @@ pub fn default_chat_url(kind: ProviderKind, base_url: &str, model_id: &str) -> S
         ProviderKind::Gemini => {
             format!("{base}/v1beta/models/{model_id}:generateContent")
         }
+        ProviderKind::AzureOpenAI => {
+            let ver = api_version.unwrap_or("2024-10-21");
+            if base.contains("/deployments/") {
+                if base.contains("api-version=") {
+                    base.to_string()
+                } else {
+                    format!("{base}?api-version={ver}")
+                }
+            } else {
+                format!("{base}/openai/deployments/{model_id}/chat/completions?api-version={ver}")
+            }
+        }
+        ProviderKind::Bedrock => {
+            if base.contains("/converse") {
+                base.to_string()
+            } else {
+                format!("{base}/model/{model_id}/converse")
+            }
+        }
+        ProviderKind::VertexAI => {
+            if base.contains(":generateContent") {
+                base.to_string()
+            } else {
+                let loc = region.unwrap_or("us-central1");
+                let proj = gcp_project.unwrap_or("default-project");
+                format!(
+                    "{base}/v1/projects/{proj}/locations/{loc}/publishers/google/models/{model_id}:generateContent"
+                )
+            }
+        }
     }
+}
+
+/// Translates an OpenAI `ChatCompletionRequest` into an AWS Bedrock Converse API payload (`LOOM-PROVIDER-009`).
+pub fn translate_request_to_bedrock_converse(req: &ChatCompletionRequest) -> Value {
+    let mut system_blocks = Vec::new();
+    let mut messages = Vec::new();
+
+    for m in &req.messages {
+        let role = m.role.trim().to_ascii_lowercase();
+        let text = match &m.content {
+            Value::String(s) => s.clone(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|i| i.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => other.to_string(),
+        };
+        if role == "system" || role == "developer" {
+            if !text.is_empty() {
+                system_blocks.push(json!({"text": text}));
+            }
+            continue;
+        }
+        messages.push(json!({
+            "role": if role == "assistant" { "assistant" } else { "user" },
+            "content": [{"text": text}]
+        }));
+    }
+
+    let mut inference_cfg = serde_json::Map::new();
+    if let Some(max_tok) = req.max_completion_tokens.or(req.max_tokens) {
+        inference_cfg.insert("maxTokens".into(), json!(max_tok));
+    }
+    if let Some(temp) = req.temperature {
+        inference_cfg.insert("temperature".into(), json!(temp));
+    }
+
+    let mut payload = json!({
+        "messages": messages,
+    });
+    if !system_blocks.is_empty() {
+        payload["system"] = Value::Array(system_blocks);
+    }
+    if !inference_cfg.is_empty() {
+        payload["inferenceConfig"] = Value::Object(inference_cfg);
+    }
+    payload
+}
+
+/// Translates an AWS Bedrock Converse API JSON response back into standard OpenAI chat.completion JSON (`LOOM-PROVIDER-009`).
+pub fn translate_bedrock_response_to_openai(bedrock_json: &Value, model_id: &str) -> Value {
+    let content = bedrock_json
+        .pointer("/output/message/content")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let input_tokens = bedrock_json
+        .pointer("/usage/inputTokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = bedrock_json
+        .pointer("/usage/outputTokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let stop_reason = match bedrock_json.get("stopReason").and_then(|v| v.as_str()) {
+        Some("max_tokens") => "length",
+        Some("tool_use") => "tool_calls",
+        _ => "stop",
+    };
+
+    json!({
+        "id": format!("chatcmpl-bedrock-{}", uuid::Uuid::new_v4()),
+        "object": "chat.completion",
+        "model": model_id,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": content,
+            },
+            "finish_reason": stop_reason,
+        }],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+        }
+    })
 }
 
 /// Translates an OpenAI `ChatCompletionRequest` into an Anthropic `/v1/messages` JSON payload

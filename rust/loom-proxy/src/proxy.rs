@@ -30,19 +30,23 @@ use crate::cancel::CancellationRegistry;
 use crate::circuit_breaker::{CircuitBreakerRegistry, RetryBudget};
 use crate::config::{DegradedSecurityMode, ProviderKind, ProxyConfig, RoutingPolicy};
 use crate::cost::{BudgetAction, CostLedgerEntry, TenantBudgetLedger, UsageBreakdown};
+use crate::distributed::DistributedStateSync;
 use crate::edge_guard::screen_messages;
 use crate::egress::{redact_egress_text, screen_tool_outputs, StreamEgressRedactor};
 use crate::engine_probe::spawn_engine_probe_loop;
 use crate::metrics::LoomMetrics;
 use crate::providers::{
     build_openai_payload_with_prompt_cache_key, translate_anthropic_response_to_openai,
-    translate_gemini_response_to_openai, translate_request_to_anthropic_with_cache,
+    translate_bedrock_response_to_openai, translate_gemini_response_to_openai,
+    translate_request_to_anthropic_with_cache, translate_request_to_bedrock_converse,
     translate_request_to_gemini_with_cache, CanonicalProviderError, ProviderRegistry,
     RequiredCapabilities,
 };
 use crate::router_client::RouterClient;
 use crate::security::{redact_secrets, TenantRateLimiter};
+use crate::sigv4::sign_aws_sigv4;
 use crate::sse::SseStreamValidator;
+use crate::tls::TlsClientConfig;
 use crate::types::{CachedPayload, ChatCompletionRequest};
 
 /// Tracks in-flight HTTP handlers and spawned SSE tasks for graceful shutdown draining (LOOM-RUST-007).
@@ -105,6 +109,7 @@ pub struct ProxyState {
     pub rate_limiter: Arc<TenantRateLimiter>,
     pub budget_ledger: Arc<TenantBudgetLedger>,
     pub billing_sink: BillingSink,
+    pub distributed_sync: DistributedStateSync,
     pub metrics: Arc<LoomMetrics>,
     pub allow_test_hooks: bool,
     pub embedded_router: bool,
@@ -149,8 +154,9 @@ impl ProxyState {
     }
 
     pub async fn from_config(cfg: ProxyConfig) -> Arc<Self> {
-        // Dedicated isolated control-plane HTTP pool so upstream saturation never starves loom_brain (LOOM-RUST-014).
-        let brain_http = reqwest::Client::builder()
+        // Dedicated isolated control-plane HTTP pool with optional custom CA / mTLS (LOOM-RUST-014, LOOM-SEC-012).
+        let tls_cfg = TlsClientConfig::from_env();
+        let brain_builder = reqwest::Client::builder()
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(
                 cfg.policy.timeouts.pool_idle_timeout_secs,
@@ -159,7 +165,13 @@ impl ProxyState {
             .connect_timeout(Duration::from_millis(
                 cfg.policy.timeouts.connect_timeout_ms.min(1500),
             ))
-            .tcp_nodelay(true)
+            .tcp_nodelay(true);
+        let brain_http = tls_cfg
+            .apply_to_builder(brain_builder)
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "Falling back to default control-plane TLS builder");
+                reqwest::Client::builder().tcp_nodelay(true)
+            })
             .build()
             .expect("failed to build control-plane reqwest client");
 
@@ -180,12 +192,16 @@ impl ProxyState {
 
         let cache =
             PrefixCache::connect_with_policy(cfg.redis_url.as_deref(), &cfg.policy.cache).await;
+        let distributed_sync =
+            DistributedStateSync::connect(cfg.redis_url.clone(), cfg.distributed_sync_enabled)
+                .await;
 
-        let router_client = RouterClient::new(
+        let router_client = RouterClient::new_with_internal_token(
             brain_http,
             &cfg.brain_url,
             cfg.policy.cascade.brain_timeout_ms,
             cfg.policy.cascade.safe_default_tier.clone(),
+            cfg.internal_auth_token.clone(),
         );
 
         let tier_names: Vec<String> = cfg.policy.tiers.keys().cloned().collect();
@@ -215,7 +231,7 @@ impl ProxyState {
 
         let billing_sink = BillingSink::new(cfg.billing_jsonl_path, 200);
 
-        Arc::new(Self {
+        let state = Arc::new(Self {
             policy: ArcSwap::from_pointee(cfg.policy),
             policy_path: cfg.policy_path,
             allow_private_upstreams: cfg.allow_private_upstreams,
@@ -229,6 +245,7 @@ impl ProxyState {
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
             billing_sink,
+            distributed_sync,
             metrics,
             allow_test_hooks: cfg.allow_test_hooks,
             embedded_router: cfg.embedded_router,
@@ -241,7 +258,24 @@ impl ProxyState {
             draining: AtomicBool::new(false),
             task_tracker: Arc::new(ActiveTaskTracker::default()),
             shutdown_grace_secs: cfg.shutdown_grace_secs,
-        })
+        });
+
+        // Background cross-replica key revocation pull loop when distributed sync is enabled (LOOM-RUST-013)
+        if state.distributed_sync.is_enabled() {
+            let st_clone = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    ticker.tick().await;
+                    let revoked_ids = st_clone.distributed_sync.pull_revoked_keys().await;
+                    for kid in revoked_ids {
+                        st_clone.auth.revoke_key(&kid, "distributed-sync");
+                    }
+                }
+            });
+        }
+
+        state
     }
 
     pub fn begin_drain(&self) {
@@ -338,6 +372,7 @@ impl ProxyState {
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
             billing_sink: BillingSink::in_memory_only(200),
+            distributed_sync: DistributedStateSync::disabled(),
             metrics,
             allow_test_hooks,
             embedded_router: false,
@@ -933,6 +968,12 @@ pub async fn admin_revoke_key(
         Err(resp) => return *resp,
     };
     let revoked = state.auth.revoke_key(&req.key_id, &admin.key_id);
+    if revoked && state.distributed_sync.is_enabled() {
+        let _ = state
+            .distributed_sync
+            .publish_revoked_key(&req.key_id)
+            .await;
+    }
     (
         StatusCode::OK,
         Json(json!({"key_id": req.key_id, "revoked": revoked})),
@@ -2208,6 +2249,76 @@ async fn chat_completions_inner(
                 }
                 rb
             }
+            ProviderKind::AzureOpenAI => {
+                let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("x-request-id", &request_id)
+                    .json(&upstream_view);
+                if let Some(ref key) = provider.api_key {
+                    rb = rb.header("api-key", key.expose());
+                }
+                rb
+            }
+            ProviderKind::Bedrock => {
+                let bedrock_payload = translate_request_to_bedrock_converse(&req);
+                let body_bytes = serde_json::to_vec(&bedrock_payload).unwrap_or_default();
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("content-type", "application/json")
+                    .header("x-request-id", &request_id);
+                if let (Some(ref ak), Some(ref sk)) =
+                    (&provider.aws_access_key, &provider.aws_secret_key)
+                {
+                    let parsed = reqwest::Url::parse(&endpoint.url).ok();
+                    let host = parsed
+                        .as_ref()
+                        .and_then(|u| u.host_str())
+                        .unwrap_or("bedrock-runtime.us-east-1.amazonaws.com");
+                    let path_str = parsed.as_ref().map(|u| u.path()).unwrap_or("/");
+                    let query_str = parsed.as_ref().and_then(|u| u.query()).unwrap_or("");
+                    let region = provider.region.as_deref().unwrap_or("us-east-1");
+                    let sig = sign_aws_sigv4(
+                        "POST",
+                        host,
+                        path_str,
+                        query_str,
+                        &body_bytes,
+                        region,
+                        "bedrock",
+                        ak.expose(),
+                        sk.expose(),
+                        provider.aws_session_token.as_ref().map(|t| t.expose()),
+                        None,
+                    );
+                    rb = rb
+                        .header("authorization", sig.authorization)
+                        .header("x-amz-date", sig.x_amz_date)
+                        .header("x-amz-content-sha256", sig.x_amz_content_sha256);
+                    if let Some(st) = sig.x_amz_security_token {
+                        rb = rb.header("x-amz-security-token", st);
+                    }
+                }
+                rb.body(body_bytes)
+            }
+            ProviderKind::VertexAI => {
+                if gemini_cached_handle.is_some() {
+                    state.metrics.provider_prompt_cache_injected_total.inc();
+                }
+                let gem_payload =
+                    translate_request_to_gemini_with_cache(&req, gemini_cached_handle.as_deref());
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("x-request-id", &request_id)
+                    .json(&gem_payload);
+                if let Some(ref key) = provider.api_key {
+                    rb = rb.header("authorization", format!("Bearer {}", key.expose()));
+                }
+                rb
+            }
             ProviderKind::Mock => {
                 let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
                 let mut rb = provider
@@ -2982,7 +3093,7 @@ async fn chat_completions_inner(
             };
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
 
-            // Translate Anthropic or Gemini native JSON responses into standard OpenAI JSON (LOOM-PROVIDER-002)
+            // Translate Anthropic, Gemini/Vertex, or Bedrock native JSON responses into standard OpenAI JSON (LOOM-PROVIDER-002, LOOM-PROVIDER-009)
             let translated_bytes: Bytes = match provider.kind {
                 ProviderKind::Anthropic => {
                     if let Ok(val) = serde_json::from_slice::<Value>(&raw_resp_bytes) {
@@ -2992,7 +3103,7 @@ async fn chat_completions_inner(
                         raw_resp_bytes
                     }
                 }
-                ProviderKind::Gemini => {
+                ProviderKind::Gemini | ProviderKind::VertexAI => {
                     if let Ok(val) = serde_json::from_slice::<Value>(&raw_resp_bytes) {
                         let oai = translate_gemini_response_to_openai(&val, &tier_cfg.model_id);
                         Bytes::from(serde_json::to_vec(&oai).unwrap_or_default())
@@ -3000,7 +3111,17 @@ async fn chat_completions_inner(
                         raw_resp_bytes
                     }
                 }
-                ProviderKind::Mock | ProviderKind::OpenAICompat => raw_resp_bytes,
+                ProviderKind::Bedrock => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw_resp_bytes) {
+                        let oai = translate_bedrock_response_to_openai(&val, &tier_cfg.model_id);
+                        Bytes::from(serde_json::to_vec(&oai).unwrap_or_default())
+                    } else {
+                        raw_resp_bytes
+                    }
+                }
+                ProviderKind::Mock | ProviderKind::OpenAICompat | ProviderKind::AzureOpenAI => {
+                    raw_resp_bytes
+                }
             };
 
             // Optional egress PII/secret redaction BEFORE caching & returning (LOOM-SEC-011)

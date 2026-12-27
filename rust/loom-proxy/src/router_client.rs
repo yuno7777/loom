@@ -19,6 +19,7 @@ pub struct RouterClient {
     decide_url: String,
     timeout: Duration,
     safe_default_tier: String,
+    internal_auth_token: Option<String>,
 }
 
 fn extract_routing_metadata(req: &ChatCompletionRequest) -> RoutingMetadata<'_> {
@@ -117,12 +118,23 @@ impl RouterClient {
         timeout_ms: u64,
         safe_default_tier: String,
     ) -> Self {
+        Self::new_with_internal_token(http, brain_base_url, timeout_ms, safe_default_tier, None)
+    }
+
+    pub fn new_with_internal_token(
+        http: reqwest::Client,
+        brain_base_url: &str,
+        timeout_ms: u64,
+        safe_default_tier: String,
+        internal_auth_token: Option<String>,
+    ) -> Self {
         let trimmed = brain_base_url.trim_end_matches('/');
         Self {
             http,
             decide_url: format!("{trimmed}/v1/decide"),
             timeout: Duration::from_millis(timeout_ms),
             safe_default_tier,
+            internal_auth_token: internal_auth_token.filter(|s| !s.trim().is_empty()),
         }
     }
 
@@ -140,7 +152,7 @@ impl RouterClient {
     }
 
     /// Calls `loom_brain /v1/decide` with structural metadata, smart head+tail compaction for huge prompts,
-    /// deadline propagation, and cancellation support (LOOM-RUST-009, LOOM-REL-003, LOOM-ML-008).
+    /// deadline propagation, optional internal service auth, and cancellation support (LOOM-RUST-009, LOOM-REL-003, LOOM-SEC-012).
     pub async fn decide(
         &self,
         req: &ChatCompletionRequest,
@@ -163,13 +175,16 @@ impl RouterClient {
             .timeout
             .min(remaining_budget.max(Duration::from_millis(1)));
 
-        let fut = self
+        let mut req_builder = self
             .http
             .post(&self.decide_url)
             .header("x-request-id", request_id)
             .timeout(effective_timeout)
-            .json(&payload)
-            .send();
+            .json(&payload);
+        if let Some(ref tok) = self.internal_auth_token {
+            req_builder = req_builder.header("x-loom-internal-token", tok);
+        }
+        let fut = req_builder.send();
 
         let resp_res = tokio::select! {
             _ = cancel_token.cancelled() => return Err(DecideCancelled),
