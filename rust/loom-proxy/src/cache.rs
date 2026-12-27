@@ -1,10 +1,143 @@
 use dashmap::DashMap;
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::CanonicalizationMode;
 use crate::types::{CachedPayload, ChatCompletionRequest, ChatMessage};
+
+/// Compact length-prefixed binary cache envelope magic (`LMC1`) avoiding double-JSON escaping
+/// of large LLM completions and SSE frame payloads (LOOM-RUST-009).
+const ENVELOPE_MAGIC: &[u8; 4] = b"LMC1";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct CompactHeader {
+    tier: String,
+    is_stream: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+/// Encodes `CachedPayload` into compact binary `LMC1` format:
+/// `[4B magic][4B header_len][header_json][4B item_count]([4B item_len][raw_utf8_bytes])*`
+pub fn encode_cached_payload(payload: &CachedPayload) -> Result<Vec<u8>, String> {
+    let hdr = CompactHeader {
+        tier: payload.tier.clone(),
+        is_stream: payload.is_stream,
+        prompt_tokens: payload.prompt_tokens,
+        completion_tokens: payload.completion_tokens,
+    };
+    let hdr_bytes =
+        serde_json::to_vec(&hdr).map_err(|e| format!("cache header serialize error: {e}"))?;
+
+    let body_est = payload.json_body.as_ref().map(|s| s.len() + 4).unwrap_or(0)
+        + payload
+            .sse_chunks
+            .as_ref()
+            .map(|v| v.iter().map(|s| s.len() + 4).sum::<usize>())
+            .unwrap_or(0);
+    let mut out = Vec::with_capacity(12 + hdr_bytes.len() + body_est);
+    out.extend_from_slice(ENVELOPE_MAGIC);
+    out.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+
+    if payload.is_stream {
+        let chunks = payload.sse_chunks.as_deref().unwrap_or(&[]);
+        out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for c in chunks {
+            let b = c.as_bytes();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+    } else {
+        let body = payload.json_body.as_deref().unwrap_or("{}");
+        let b = body.as_bytes();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    Ok(out)
+}
+
+/// Decodes either compact `LMC1` binary format or legacy JSON `CachedPayload`.
+pub fn decode_cached_payload(raw: &[u8]) -> Result<CachedPayload, String> {
+    if raw.len() >= 12 && &raw[..4] == ENVELOPE_MAGIC {
+        let hdr_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        let hdr_end = 8usize
+            .checked_add(hdr_len)
+            .ok_or_else(|| "corrupt cache header len".to_string())?;
+        if hdr_end + 4 > raw.len() {
+            return Err("truncated cache envelope header".to_string());
+        }
+        let hdr: CompactHeader = serde_json::from_slice(&raw[8..hdr_end])
+            .map_err(|e| format!("cache header deserialize error: {e}"))?;
+        let count = u32::from_le_bytes([
+            raw[hdr_end],
+            raw[hdr_end + 1],
+            raw[hdr_end + 2],
+            raw[hdr_end + 3],
+        ]) as usize;
+        let mut cursor = hdr_end + 4;
+        if hdr.is_stream {
+            let mut frames = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                if cursor + 4 > raw.len() {
+                    return Err("truncated SSE frame length".to_string());
+                }
+                let flen = u32::from_le_bytes([
+                    raw[cursor],
+                    raw[cursor + 1],
+                    raw[cursor + 2],
+                    raw[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                if cursor + flen > raw.len() {
+                    return Err("truncated SSE frame payload".to_string());
+                }
+                let s = std::str::from_utf8(&raw[cursor..cursor + flen])
+                    .map_err(|e| format!("invalid UTF-8 in cached SSE frame: {e}"))?;
+                frames.push(s.to_string());
+                cursor += flen;
+            }
+            return Ok(CachedPayload {
+                tier: hdr.tier,
+                is_stream: true,
+                json_body: None,
+                sse_chunks: Some(frames),
+                prompt_tokens: hdr.prompt_tokens,
+                completion_tokens: hdr.completion_tokens,
+            });
+        } else {
+            if count == 0 || cursor + 4 > raw.len() {
+                return Err("truncated JSON body length".to_string());
+            }
+            let blen = u32::from_le_bytes([
+                raw[cursor],
+                raw[cursor + 1],
+                raw[cursor + 2],
+                raw[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            if cursor + blen > raw.len() {
+                return Err("truncated JSON body payload".to_string());
+            }
+            let s = std::str::from_utf8(&raw[cursor..cursor + blen])
+                .map_err(|e| format!("invalid UTF-8 in cached JSON body: {e}"))?;
+            return Ok(CachedPayload {
+                tier: hdr.tier,
+                is_stream: false,
+                json_body: Some(s.to_string()),
+                sse_chunks: None,
+                prompt_tokens: hdr.prompt_tokens,
+                completion_tokens: hdr.completion_tokens,
+            });
+        }
+    }
+
+    // Backwards-compatible fallback for legacy JSON entries
+    serde_json::from_slice(raw).map_err(|e| format!("cache deserialize error: {e}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheKeys {
@@ -12,8 +145,6 @@ pub struct CacheKeys {
     pub prefix_key: String,
 }
 
-/// Canonicalizes a JSON value with deterministic sorted object keys.
-/// Under `Strict` mode (default, LOOM-CACHE-002), string bytes and whitespace are preserved verbatim.
 fn canonicalize_value(val: &Value, mode: CanonicalizationMode) -> Value {
     match val {
         Value::String(s) => match mode {
@@ -36,7 +167,6 @@ fn canonicalize_value(val: &Value, mode: CanonicalizationMode) -> Value {
     }
 }
 
-/// Produces deterministic canonical JSON for a slice of chat messages, including tool metadata.
 pub fn canonicalize_messages(messages: &[ChatMessage], mode: CanonicalizationMode) -> String {
     let norm: Vec<Value> = messages
         .iter()
@@ -96,8 +226,6 @@ fn canonical_params_json(req: &ChatCompletionRequest, mode: CanonicalizationMode
     if let Some(n) = req.n {
         params.insert("n".to_string(), Value::from(n));
     }
-    // Include all response-affecting extra fields (tools, tool_choice, response_format, stop,
-    // reasoning_effort, logit_bias, penalties, etc.), excluding transport-only stream_options.
     let mut extra_keys: Vec<&String> = req.extra.keys().collect();
     extra_keys.sort();
     for k in extra_keys {
@@ -109,8 +237,6 @@ fn canonical_params_json(req: &ChatCompletionRequest, mode: CanonicalizationMode
     serde_json::to_string(&Value::Object(params)).unwrap_or_default()
 }
 
-/// Computes v2 tenant-isolated, policy-epoch-versioned `full_key` and `prefix_key` using `blake3`
-/// covering all response-affecting parameters (LOOM-CACHE-001, LOOM-CACHE-002).
 pub fn compute_cache_keys_v2(
     tenant_namespace: &str,
     routing_policy_epoch: &str,
@@ -177,7 +303,7 @@ fn sanitize_key_segment(seg: &str) -> String {
 #[derive(Clone)]
 pub enum CacheBackend {
     Redis(Box<ConnectionManager>),
-    Memory(std::sync::Arc<DashMap<String, String>>),
+    Memory(std::sync::Arc<DashMap<String, Vec<u8>>>),
     Disabled,
 }
 
@@ -294,32 +420,25 @@ impl PrefixCache {
             CacheBackend::Disabled => Ok(None),
             CacheBackend::Memory(map) => {
                 if let Some(raw) = map.get(full_key) {
-                    let payload: CachedPayload = serde_json::from_str(raw.value())
-                        .map_err(|e| format!("cache deserialize error: {e}"))?;
-                    Ok(Some(payload))
+                    decode_cached_payload(raw.value()).map(Some)
                 } else {
                     Ok(None)
                 }
             }
             CacheBackend::Redis(mgr) => {
                 let mut conn = (**mgr).clone();
-                let raw: Option<String> = conn
+                let raw: Option<Vec<u8>> = conn
                     .get(full_key)
                     .await
                     .map_err(|e| format!("redis GET error: {e}"))?;
                 match raw {
-                    Some(s) => {
-                        let payload: CachedPayload = serde_json::from_str(&s)
-                            .map_err(|e| format!("cache deserialize error: {e}"))?;
-                        Ok(Some(payload))
-                    }
+                    Some(bytes) => decode_cached_payload(&bytes).map(Some),
                     None => Ok(None),
                 }
             }
         }
     }
 
-    /// Checks whether `prefix_key` already exists in the cache (observing multi-turn prefix reuse).
     pub async fn check_prefix_hit(&self, prefix_key: &str) -> Result<bool, String> {
         match &self.backend {
             CacheBackend::Disabled => Ok(false),
@@ -340,24 +459,23 @@ impl PrefixCache {
         keys: &CacheKeys,
         payload: &CachedPayload,
     ) -> Result<(), String> {
-        let serialized =
-            serde_json::to_string(payload).map_err(|e| format!("cache serialize error: {e}"))?;
+        let encoded = encode_cached_payload(payload)?;
 
         match &self.backend {
             CacheBackend::Disabled => Ok(()),
             CacheBackend::Memory(map) => {
-                map.insert(keys.full_key.clone(), serialized);
-                map.insert(keys.prefix_key.clone(), payload.tier.clone());
+                map.insert(keys.full_key.clone(), encoded);
+                map.insert(keys.prefix_key.clone(), payload.tier.as_bytes().to_vec());
                 Ok(())
             }
             CacheBackend::Redis(mgr) => {
                 let mut conn = (**mgr).clone();
                 let _: () = conn
-                    .set_ex(&keys.full_key, serialized, self.ttl_seconds)
+                    .set_ex(&keys.full_key, encoded, self.ttl_seconds)
                     .await
                     .map_err(|e| format!("redis SETEX full error: {e}"))?;
                 let _: () = conn
-                    .set_ex(&keys.prefix_key, &payload.tier, self.ttl_seconds)
+                    .set_ex(&keys.prefix_key, payload.tier.as_bytes(), self.ttl_seconds)
                     .await
                     .map_err(|e| format!("redis SETEX prefix error: {e}"))?;
                 Ok(())
@@ -412,6 +530,39 @@ mod tests {
     }
 
     #[test]
+    fn test_compact_binary_envelope_roundtrip_json_and_sse() {
+        let json_payload = CachedPayload {
+            tier: "local_small".into(),
+            is_stream: false,
+            json_body: Some(r#"{"choices":[{"message":{"content":"hello \"world\" 🚀"}}]}"#.into()),
+            sse_chunks: None,
+            prompt_tokens: 42,
+            completion_tokens: 17,
+        };
+        let encoded = encode_cached_payload(&json_payload).unwrap();
+        assert_eq!(&encoded[..4], b"LMC1");
+        let decoded = decode_cached_payload(&encoded).unwrap();
+        assert_eq!(decoded.json_body, json_payload.json_body);
+        assert_eq!(decoded.prompt_tokens, 42);
+        assert_eq!(decoded.completion_tokens, 17);
+
+        let sse_payload = CachedPayload {
+            tier: "local_medium".into(),
+            is_stream: true,
+            json_body: None,
+            sse_chunks: Some(vec![
+                "data: {\"delta\":\"a\"}\n\n".into(),
+                "data: [DONE]\n\n".into(),
+            ]),
+            prompt_tokens: 10,
+            completion_tokens: 2,
+        };
+        let enc_sse = encode_cached_payload(&sse_payload).unwrap();
+        let dec_sse = decode_cached_payload(&enc_sse).unwrap();
+        assert_eq!(dec_sse.sse_chunks, sse_payload.sse_chunks);
+    }
+
+    #[test]
     fn test_strict_canonicalization_preserves_whitespace_and_sorts_keys() {
         let r1 = make_req(vec![msg("user", json!("  def foo():\n    pass"))]);
         let r2 = make_req(vec![msg("user", json!("def foo():\n    pass"))]);
@@ -419,7 +570,6 @@ mod tests {
         let k2 = compute_cache_keys_v2("t1", "1.0", "1", &r2, 4, CanonicalizationMode::Strict);
         assert_ne!(k1.full_key, k2.full_key);
 
-        // JSON object key order inside content is canonicalized deterministically
         let obj1 = make_req(vec![msg("User ", json!({"b": 1, "a": 2}))]);
         let obj2 = make_req(vec![msg("user", json!({"a": 2, "b": 1}))]);
         let ko1 = compute_cache_keys_v2("t1", "1.0", "1", &obj1, 4, CanonicalizationMode::Strict);

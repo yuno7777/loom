@@ -1,7 +1,7 @@
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::{BrainDecideRequest, BrainDecideResponse, ChatCompletionRequest};
+use crate::types::{BorrowedBrainDecideRequest, BrainDecideResponse, ChatCompletionRequest};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DecideCancelled;
@@ -43,27 +43,31 @@ impl RouterClient {
         }
     }
 
-    /// Calls `loom_brain /v1/decide` with deadline and cancellation support.
-    /// Falls back to Tier 3 `safe_default` on timeout or error (never fails the caller).
-    /// Returns `Err(())` only if cancelled via `cancel_token`.
+    /// Calls `loom_brain /v1/decide` with zero-clone serialization, deadline propagation,
+    /// and cancellation support across both send and JSON body reads (LOOM-RUST-009, LOOM-REL-003).
     pub async fn decide(
         &self,
         req: &ChatCompletionRequest,
         request_id: &str,
         force_low_confidence: bool,
+        remaining_budget: Duration,
         cancel_token: &CancellationToken,
     ) -> Result<BrainDecideResponse, DecideCancelled> {
-        let payload = BrainDecideRequest {
-            messages: req.messages.clone(),
+        let payload = BorrowedBrainDecideRequest {
+            messages: &req.messages,
             has_multimodal: req.has_multimodal(),
-            request_id: request_id.to_string(),
+            request_id,
             force_low_confidence,
         };
+        let effective_timeout = self
+            .timeout
+            .min(remaining_budget.max(Duration::from_millis(1)));
 
         let fut = self
             .http
             .post(&self.decide_url)
-            .timeout(self.timeout)
+            .header("x-request-id", request_id)
+            .timeout(effective_timeout)
             .json(&payload)
             .send();
 
@@ -74,10 +78,18 @@ impl RouterClient {
 
         match resp_res {
             Ok(resp) if resp.status().is_success() => {
-                match resp.json::<BrainDecideResponse>().await {
-                    Ok(decision) => Ok(decision),
-                    Err(e) => {
+                let json_res = tokio::select! {
+                    _ = cancel_token.cancelled() => return Err(DecideCancelled),
+                    res = tokio::time::timeout(effective_timeout, resp.json::<BrainDecideResponse>()) => res,
+                };
+                match json_res {
+                    Ok(Ok(decision)) => Ok(decision),
+                    Ok(Err(e)) => {
                         tracing::warn!(error = %e, "Failed to parse loom_brain response; falling back to Tier 3 safe_default");
+                        Ok(self.safe_default_response())
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out reading loom_brain JSON body; falling back to Tier 3 safe_default");
                         Ok(self.safe_default_response())
                     }
                 }

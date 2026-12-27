@@ -1182,3 +1182,208 @@ async fn test_gateway_auth_tenant_cache_and_metrics_isolation() {
         .unwrap();
     assert_eq!(r_m_ok.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_body_size_limit_413_and_concurrency_shedding_503() {
+    let brain = MockServer::start().await;
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/decide"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(250))
+                .set_body_json(json!({
+                    "tier": "local_small",
+                    "decision_source": "laya_local",
+                    "confidence": 0.95
+                })),
+        )
+        .mount(&brain)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(openai_json_body("loom-local-small-8b", "OK")),
+        )
+        .mount(&upstream)
+        .await;
+
+    let policy = RoutingPolicy::fallback_default(&upstream.uri());
+    // Tiny max_body_bytes=256 and max_concurrent_requests=1
+    let state = ProxyState::new_for_test_full(
+        policy,
+        PrefixCache::disabled(),
+        &brain.uri(),
+        false,
+        loom_proxy::auth::AuthConfig::disabled_local(),
+        256,
+        1,
+    );
+    let app = build_router(state.clone());
+
+    // 1. Oversized payload -> HTTP 413 OpenAI JSON with X-Request-Id echoed
+    let big_content = "x".repeat(400);
+    let big_body = json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": big_content}]
+    });
+    let r413 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-request-id", "req-oversized-1")
+                .body(Body::from(big_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        r413.headers().get("x-request-id").unwrap(),
+        "req-oversized-1"
+    );
+    let b413 = r413.into_body().collect().await.unwrap().to_bytes();
+    let j413: serde_json::Value = serde_json::from_slice(&b413).unwrap();
+    assert_eq!(j413["error"]["code"], "payload_too_large");
+
+    // 2. Exceed concurrency cap (1) -> second concurrent request gets 503 + Retry-After
+    let small = json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]});
+    let app1 = app.clone();
+    let s1 = small.to_string();
+    let h1 = tokio::spawn(async move {
+        app1.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(s1))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let r503 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(small.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r503.headers().get("retry-after").unwrap(), "1");
+    let r1 = h1.await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let prom = state.metrics.render_prometheus();
+    assert!(prom.contains("loom_requests_rejected_total"));
+}
+
+#[tokio::test]
+async fn test_readyz_draining_and_multihop_failover_and_ttft_timeout() {
+    let brain = MockServer::start().await;
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/decide"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tier": "local_small",
+            "decision_source": "laya_local",
+            "confidence": 0.94
+        })))
+        .mount(&brain)
+        .await;
+
+    // local_small stalls past ttft_timeout_ms (80ms)
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("x-loom-target-tier", "local_small"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(300)))
+        .mount(&upstream)
+        .await;
+
+    // local_medium returns 503
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("x-loom-target-tier", "local_medium"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&upstream)
+        .await;
+
+    // frontier_reasoning succeeds!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("x-loom-target-tier", "frontier_reasoning"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_json_body("loom-frontier-reasoning", "Hop 3 OK")),
+        )
+        .mount(&upstream)
+        .await;
+
+    let mut policy = RoutingPolicy::fallback_default(&upstream.uri());
+    policy.timeouts.ttft_timeout_ms = 80;
+
+    let state = ProxyState::new_for_test(policy, PrefixCache::disabled(), &brain.uri());
+    let app = build_router(state.clone());
+
+    // /readyz -> 200 before drain, 503 immediately after begin_drain()
+    let r_ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ready.status(), StatusCode::OK);
+
+    // 2-hop failover: local_small (ttft_timeout) -> local_medium (http_503) -> frontier_reasoning (200)
+    let body = json!({"model": "auto", "messages": [{"role": "user", "content": "2-hop"}]});
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("x-loom-tier").unwrap(),
+        "frontier_reasoning"
+    );
+
+    let prom = state.metrics.render_prometheus();
+    // Both hops must be recorded in loom_failover_total!
+    assert!(prom.contains("from_tier=\"local_small\""));
+    assert!(prom.contains("from_tier=\"local_medium\""));
+    assert!(prom.contains("loom_upstream_timeouts_total"));
+    assert!(prom.contains("loom_decision_latency_ms"));
+
+    state.begin_drain();
+    let r_drain = app
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_drain.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

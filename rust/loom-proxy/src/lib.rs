@@ -15,13 +15,14 @@ use axum::Router;
 use std::sync::Arc;
 
 use crate::auth::build_cors_layer;
-use crate::proxy::{chat_completions, healthz, metrics_handler, ProxyState};
+use crate::proxy::{chat_completions, healthz, metrics_handler, readyz, ProxyState};
 
 pub fn build_router(state: Arc<ProxyState>) -> Router {
     let cors = build_cors_layer(&state.cors_allowed_origins);
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
         .layer(cors)
         .with_state(state)

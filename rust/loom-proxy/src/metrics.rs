@@ -7,6 +7,7 @@ pub struct LoomMetrics {
     pub registry: Registry,
     pub requests_total: CounterVec,
     pub proxy_overhead_ms: Histogram,
+    pub decision_latency_ms: Histogram,
     pub cache_hits_total: IntCounter,
     pub cache_misses_total: IntCounter,
     pub prefix_cache_hits_total: IntCounter,
@@ -18,6 +19,10 @@ pub struct LoomMetrics {
     pub inflight_requests: IntGauge,
     pub stream_errors_total: IntCounter,
     pub provider_auth_errors_total: CounterVec,
+    pub requests_rejected_total: CounterVec,
+    pub slow_consumer_aborts_total: IntCounter,
+    pub retry_budget_exhausted_total: IntCounter,
+    pub upstream_timeouts_total: CounterVec,
 }
 
 impl LoomMetrics {
@@ -36,7 +41,7 @@ impl LoomMetrics {
         let proxy_overhead_ms = Histogram::with_opts(
             HistogramOpts::new(
                 "loom_proxy_overhead_ms",
-                "Loom proxy and routing overhead latency in milliseconds",
+                "Loom proxy overhead latency excluding upstream LLM execution (ms)",
             )
             .buckets(vec![
                 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0,
@@ -44,6 +49,18 @@ impl LoomMetrics {
             ]),
         )
         .expect("proxy_overhead_ms metric");
+
+        let decision_latency_ms = Histogram::with_opts(
+            HistogramOpts::new(
+                "loom_decision_latency_ms",
+                "Control-plane decision cascade latency in milliseconds",
+            )
+            .buckets(vec![
+                0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0,
+                5000.0,
+            ]),
+        )
+        .expect("decision_latency_ms metric");
 
         let cache_hits_total = IntCounter::new(
             "loom_cache_hits_total",
@@ -101,7 +118,7 @@ impl LoomMetrics {
 
         let inflight_requests = IntGauge::new(
             "loom_inflight_requests",
-            "Current number of in-flight proxy requests",
+            "Current number of in-flight proxy requests (including active SSE streams)",
         )
         .expect("inflight_requests");
 
@@ -120,9 +137,42 @@ impl LoomMetrics {
         )
         .expect("provider_auth_errors_total");
 
+        let requests_rejected_total = CounterVec::new(
+            Opts::new(
+                "loom_requests_rejected_total",
+                "Total requests shed by admission control or overload protection",
+            ),
+            &["reason"],
+        )
+        .expect("requests_rejected_total");
+
+        let slow_consumer_aborts_total = IntCounter::new(
+            "loom_slow_consumer_aborts_total",
+            "Total SSE streams aborted due to slow client writes exceeding write timeout",
+        )
+        .expect("slow_consumer_aborts_total");
+
+        let retry_budget_exhausted_total = IntCounter::new(
+            "loom_retry_budget_exhausted_total",
+            "Total failover attempts suppressed because sliding-window retry budget was exhausted",
+        )
+        .expect("retry_budget_exhausted_total");
+
+        let upstream_timeouts_total = CounterVec::new(
+            Opts::new(
+                "loom_upstream_timeouts_total",
+                "Total upstream timeouts by tier and phase (ttft, stream_idle, total_deadline, body_read)",
+            ),
+            &["tier", "phase"],
+        )
+        .expect("upstream_timeouts_total");
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry
             .register(Box::new(proxy_overhead_ms.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(decision_latency_ms.clone()))
             .unwrap();
         registry
             .register(Box::new(cache_hits_total.clone()))
@@ -155,11 +205,24 @@ impl LoomMetrics {
         registry
             .register(Box::new(provider_auth_errors_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(requests_rejected_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(slow_consumer_aborts_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(retry_budget_exhausted_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(upstream_timeouts_total.clone()))
+            .unwrap();
 
         Self {
             registry,
             requests_total,
             proxy_overhead_ms,
+            decision_latency_ms,
             cache_hits_total,
             cache_misses_total,
             prefix_cache_hits_total,
@@ -171,6 +234,10 @@ impl LoomMetrics {
             inflight_requests,
             stream_errors_total,
             provider_auth_errors_total,
+            requests_rejected_total,
+            slow_consumer_aborts_total,
+            retry_budget_exhausted_total,
+            upstream_timeouts_total,
         }
     }
 

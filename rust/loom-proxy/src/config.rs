@@ -33,6 +33,110 @@ fn default_half_open_timeout_ms() -> u64 {
     30_000
 }
 
+fn default_half_open_success_threshold() -> u32 {
+    1
+}
+
+fn default_window_min_requests() -> u64 {
+    20
+}
+
+fn default_window_error_rate_threshold() -> f64 {
+    0.50
+}
+
+fn default_connect_timeout_ms() -> u64 {
+    2_000
+}
+
+fn default_ttft_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_stream_idle_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_total_request_timeout_ms() -> u64 {
+    120_000
+}
+
+fn default_client_write_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_pool_idle_timeout_secs() -> u64 {
+    90
+}
+
+fn default_tcp_keepalive_secs() -> u64 {
+    30
+}
+
+fn default_retry_budget_ratio() -> f64 {
+    0.20
+}
+
+fn default_retry_budget_min_per_sec() -> u32 {
+    5
+}
+
+fn default_max_tier_concurrency() -> usize {
+    512
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TimeoutPolicy {
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_ttft_timeout_ms")]
+    pub ttft_timeout_ms: u64,
+    #[serde(default = "default_stream_idle_timeout_ms")]
+    pub stream_idle_timeout_ms: u64,
+    #[serde(default = "default_total_request_timeout_ms")]
+    pub total_request_timeout_ms: u64,
+    #[serde(default = "default_client_write_timeout_ms")]
+    pub client_write_timeout_ms: u64,
+    #[serde(default = "default_pool_idle_timeout_secs")]
+    pub pool_idle_timeout_secs: u64,
+    #[serde(default = "default_tcp_keepalive_secs")]
+    pub tcp_keepalive_secs: u64,
+}
+
+impl Default for TimeoutPolicy {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: default_connect_timeout_ms(),
+            ttft_timeout_ms: default_ttft_timeout_ms(),
+            stream_idle_timeout_ms: default_stream_idle_timeout_ms(),
+            total_request_timeout_ms: default_total_request_timeout_ms(),
+            client_write_timeout_ms: default_client_write_timeout_ms(),
+            pool_idle_timeout_secs: default_pool_idle_timeout_secs(),
+            tcp_keepalive_secs: default_tcp_keepalive_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RetryPolicy {
+    #[serde(default = "default_retry_budget_ratio")]
+    pub retry_budget_ratio: f64,
+    #[serde(default = "default_retry_budget_min_per_sec")]
+    pub min_retries_per_sec: u32,
+    #[serde(default)]
+    pub retry_on_body_read_error: bool,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            retry_budget_ratio: default_retry_budget_ratio(),
+            min_retries_per_sec: default_retry_budget_min_per_sec(),
+            retry_on_body_read_error: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CascadePolicy {
     pub local_confidence_threshold: f64,
@@ -67,6 +171,12 @@ pub struct CircuitBreakerPolicy {
     pub half_open_max_probes: u32,
     #[serde(default = "default_half_open_timeout_ms")]
     pub half_open_timeout_ms: u64,
+    #[serde(default = "default_half_open_success_threshold")]
+    pub half_open_success_threshold: u32,
+    #[serde(default = "default_window_min_requests")]
+    pub window_min_requests: u64,
+    #[serde(default = "default_window_error_rate_threshold")]
+    pub window_error_rate_threshold: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -77,6 +187,10 @@ pub struct TierConfig {
     pub output_cost_per_1m_usd: f64,
     #[serde(default)]
     pub failover_chain: Vec<String>,
+    #[serde(default = "default_max_tier_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default)]
+    pub ttft_timeout_ms: Option<u64>,
 }
 
 impl TierConfig {
@@ -92,6 +206,10 @@ pub struct RoutingPolicy {
     pub cascade: CascadePolicy,
     pub cache: CachePolicy,
     pub circuit_breaker: CircuitBreakerPolicy,
+    #[serde(default)]
+    pub timeouts: TimeoutPolicy,
+    #[serde(default)]
+    pub retry: RetryPolicy,
     pub tiers: HashMap<String, TierConfig>,
     pub baseline_tier: String,
 }
@@ -138,6 +256,8 @@ impl RoutingPolicy {
                 input_cost_per_1m_usd: 0.05,
                 output_cost_per_1m_usd: 0.10,
                 failover_chain: vec!["local_medium".to_string(), "frontier_reasoning".to_string()],
+                max_concurrency: default_max_tier_concurrency(),
+                ttft_timeout_ms: None,
             },
         );
         tiers.insert(
@@ -148,6 +268,8 @@ impl RoutingPolicy {
                 input_cost_per_1m_usd: 0.25,
                 output_cost_per_1m_usd: 0.60,
                 failover_chain: vec!["frontier_reasoning".to_string(), "local_small".to_string()],
+                max_concurrency: default_max_tier_concurrency(),
+                ttft_timeout_ms: None,
             },
         );
         tiers.insert(
@@ -158,6 +280,8 @@ impl RoutingPolicy {
                 input_cost_per_1m_usd: 5.00,
                 output_cost_per_1m_usd: 15.00,
                 failover_chain: vec!["local_medium".to_string()],
+                max_concurrency: default_max_tier_concurrency(),
+                ttft_timeout_ms: None,
             },
         );
         Self {
@@ -185,7 +309,12 @@ impl RoutingPolicy {
                 recovery_timeout_ms: 15000,
                 half_open_max_probes: 2,
                 half_open_timeout_ms: default_half_open_timeout_ms(),
+                half_open_success_threshold: default_half_open_success_threshold(),
+                window_min_requests: default_window_min_requests(),
+                window_error_rate_threshold: default_window_error_rate_threshold(),
             },
+            timeouts: TimeoutPolicy::default(),
+            retry: RetryPolicy::default(),
             tiers,
             baseline_tier: "frontier_reasoning".to_string(),
         }
@@ -218,7 +347,6 @@ pub fn expand_env_vars(input: &str) -> String {
             out.push_str(&val);
             cursor = after_open + end_rel + 1;
         } else {
-            // Unclosed `${` — emit verbatim and stop scanning.
             out.push_str(&input[cursor + start_rel..]);
             break;
         }
@@ -235,6 +363,9 @@ pub struct ProxyConfig {
     pub allow_test_hooks: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
+    pub max_body_bytes: usize,
+    pub max_concurrent_requests: usize,
+    pub shutdown_grace_secs: u64,
 }
 
 impl ProxyConfig {
@@ -267,6 +398,18 @@ impl ProxyConfig {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(default_cors_origins);
+        let max_body_bytes = std::env::var("LOOM_MAX_BODY_BYTES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4 * 1024 * 1024); // 4 MiB default
+        let max_concurrent_requests = std::env::var("LOOM_MAX_CONCURRENT_REQUESTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let shutdown_grace_secs = std::env::var("LOOM_SHUTDOWN_GRACE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
 
         let policy = match RoutingPolicy::from_file(&policy_path) {
             Ok(p) => p,
@@ -284,6 +427,9 @@ impl ProxyConfig {
             allow_test_hooks,
             auth,
             cors_allowed_origins,
+            max_body_bytes,
+            max_concurrent_requests,
+            shutdown_grace_secs,
         }
     }
 }

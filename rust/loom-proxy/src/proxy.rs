@@ -6,16 +6,19 @@ use axum::Json;
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::auth::{default_cors_origins, AuthConfig, KeyRole};
 use crate::cache::PrefixCache;
 use crate::cancel::CancellationRegistry;
-use crate::circuit_breaker::CircuitBreakerRegistry;
+use crate::circuit_breaker::{CircuitBreakerRegistry, RetryBudget};
 use crate::config::{DegradedSecurityMode, ProxyConfig, RoutingPolicy};
 use crate::edge_guard::screen_messages;
 use crate::metrics::LoomMetrics;
@@ -23,23 +26,83 @@ use crate::router_client::RouterClient;
 use crate::sse::SseStreamValidator;
 use crate::types::{CachedPayload, ChatCompletionRequest};
 
+/// Tracks in-flight HTTP handlers and spawned SSE tasks for graceful shutdown draining (LOOM-RUST-007).
+#[derive(Default)]
+pub struct ActiveTaskTracker {
+    count: AtomicUsize,
+    zero_notify: Notify,
+}
+
+impl ActiveTaskTracker {
+    pub fn track(self: &Arc<Self>) -> ActiveTaskGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ActiveTaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_zero(&self, grace: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.count.load(Ordering::Acquire) > 0 {
+            let notified = self.zero_notify.notified();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.count.load(Ordering::Acquire) == 0;
+            }
+        }
+        true
+    }
+}
+
+pub struct ActiveTaskGuard {
+    tracker: Arc<ActiveTaskTracker>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.zero_notify.notify_waiters();
+        }
+    }
+}
+
 pub struct ProxyState {
     pub policy: RoutingPolicy,
     pub cache: PrefixCache,
     pub router_client: RouterClient,
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
+    pub retry_budget: Arc<RetryBudget>,
     pub cancel_registry: Arc<CancellationRegistry>,
     pub metrics: Arc<LoomMetrics>,
     pub http: reqwest::Client,
     pub allow_test_hooks: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
+    pub max_body_bytes: usize,
+    pub concurrency_limiter: Arc<Semaphore>,
+    pub tier_limiters: HashMap<String, Arc<Semaphore>>,
+    pub draining: AtomicBool,
+    pub task_tracker: Arc<ActiveTaskTracker>,
+    pub shutdown_grace_secs: u64,
 }
 
 impl ProxyState {
     pub async fn from_config(cfg: ProxyConfig) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .pool_max_idle_per_host(256)
+            .pool_idle_timeout(Duration::from_secs(
+                cfg.policy.timeouts.pool_idle_timeout_secs,
+            ))
+            .tcp_keepalive(Duration::from_secs(cfg.policy.timeouts.tcp_keepalive_secs))
+            .connect_timeout(Duration::from_millis(
+                cfg.policy.timeouts.connect_timeout_ms,
+            ))
             .tcp_nodelay(true)
             .build()
             .expect("failed to build reqwest client");
@@ -65,6 +128,18 @@ impl ProxyState {
             cfg.policy.circuit_breaker.clone(),
             tier_names.clone(),
         ));
+        let retry_budget = Arc::new(RetryBudget::new(
+            cfg.policy.retry.retry_budget_ratio,
+            cfg.policy.retry.min_retries_per_sec,
+        ));
+        let mut tier_limiters = HashMap::new();
+        for (name, tcfg) in &cfg.policy.tiers {
+            tier_limiters.insert(
+                name.clone(),
+                Arc::new(Semaphore::new(tcfg.max_concurrency.max(1))),
+            );
+        }
+
         let metrics = Arc::new(LoomMetrics::new());
         for t in &tier_names {
             metrics
@@ -78,13 +153,28 @@ impl ProxyState {
             cache,
             router_client,
             circuit_breakers,
+            retry_budget,
             cancel_registry: Arc::new(CancellationRegistry::new()),
             metrics,
             http,
             allow_test_hooks: cfg.allow_test_hooks,
             auth: cfg.auth,
             cors_allowed_origins: cfg.cors_allowed_origins,
+            max_body_bytes: cfg.max_body_bytes,
+            concurrency_limiter: Arc::new(Semaphore::new(cfg.max_concurrent_requests.max(1))),
+            tier_limiters,
+            draining: AtomicBool::new(false),
+            task_tracker: Arc::new(ActiveTaskTracker::default()),
+            shutdown_grace_secs: cfg.shutdown_grace_secs,
         })
+    }
+
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
     }
 
     pub fn new_for_test(policy: RoutingPolicy, cache: PrefixCache, brain_url: &str) -> Arc<Self> {
@@ -104,7 +194,28 @@ impl ProxyState {
         allow_test_hooks: bool,
         auth: AuthConfig,
     ) -> Arc<Self> {
+        Self::new_for_test_full(
+            policy,
+            cache,
+            brain_url,
+            allow_test_hooks,
+            auth,
+            4 * 1024 * 1024,
+            4096,
+        )
+    }
+
+    pub fn new_for_test_full(
+        policy: RoutingPolicy,
+        cache: PrefixCache,
+        brain_url: &str,
+        allow_test_hooks: bool,
+        auth: AuthConfig,
+        max_body_bytes: usize,
+        max_concurrent_requests: usize,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(policy.timeouts.connect_timeout_ms))
             .tcp_nodelay(true)
             .build()
             .expect("test reqwest client");
@@ -119,6 +230,17 @@ impl ProxyState {
             policy.circuit_breaker.clone(),
             tier_names.clone(),
         ));
+        let retry_budget = Arc::new(RetryBudget::new(
+            policy.retry.retry_budget_ratio,
+            policy.retry.min_retries_per_sec,
+        ));
+        let mut tier_limiters = HashMap::new();
+        for (name, tcfg) in &policy.tiers {
+            tier_limiters.insert(
+                name.clone(),
+                Arc::new(Semaphore::new(tcfg.max_concurrency.max(1))),
+            );
+        }
         let metrics = Arc::new(LoomMetrics::new());
         for t in &tier_names {
             metrics
@@ -131,24 +253,41 @@ impl ProxyState {
             cache,
             router_client,
             circuit_breakers,
+            retry_budget,
             cancel_registry: Arc::new(CancellationRegistry::new()),
             metrics,
             http,
             allow_test_hooks,
             auth,
             cors_allowed_origins: default_cors_origins(),
+            max_body_bytes,
+            concurrency_limiter: Arc::new(Semaphore::new(max_concurrent_requests.max(1))),
+            tier_limiters,
+            draining: AtomicBool::new(false),
+            task_tracker: Arc::new(ActiveTaskTracker::default()),
+            shutdown_grace_secs: 5,
         })
     }
 }
 
 struct InflightGuard {
     metrics: Arc<LoomMetrics>,
+    _task_guard: ActiveTaskGuard,
+    _concurrency_permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl InflightGuard {
-    fn new(metrics: Arc<LoomMetrics>) -> Self {
+    fn new(
+        metrics: Arc<LoomMetrics>,
+        task_guard: ActiveTaskGuard,
+        concurrency_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
         metrics.inflight_requests.inc();
-        Self { metrics }
+        Self {
+            metrics,
+            _task_guard: task_guard,
+            _concurrency_permit: concurrency_permit,
+        }
     }
 }
 
@@ -186,6 +325,32 @@ fn attach_loom_headers(
             headers.insert(name, val);
         }
     }
+}
+
+fn openai_error_response(
+    status: StatusCode,
+    message: &str,
+    err_type: &str,
+    code: &str,
+    request_id: &str,
+) -> Response {
+    let mut resp = (
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": err_type,
+                "param": null,
+                "code": code
+            }
+        })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(request_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), val);
+    }
+    resp
 }
 
 fn is_truthy_header(headers: &HeaderMap, name: &str) -> bool {
@@ -230,14 +395,61 @@ fn build_candidate_chain(policy: &RoutingPolicy, primary: &str) -> Vec<String> {
     chain
 }
 
+fn flush_failover_hops(
+    metrics: &LoomMetrics,
+    failed_hops: &mut Vec<(String, String)>,
+    winner: &str,
+) {
+    if failed_hops.is_empty() {
+        return;
+    }
+    for idx in 0..failed_hops.len() {
+        let (ref from_tier, ref reason) = failed_hops[idx];
+        let to_tier = if idx + 1 < failed_hops.len() {
+            failed_hops[idx + 1].0.as_str()
+        } else {
+            winner
+        };
+        metrics
+            .failover_total
+            .with_label_values(&[from_tier.as_str(), to_tier, reason.as_str()])
+            .inc();
+    }
+    failed_hops.clear();
+}
+
 pub async fn healthz(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
     let redis_ok = state.cache.ping().await;
     let breakers = state.circuit_breakers.snapshot();
     Json(json!({
         "status": "ok",
         "redis_connected": redis_ok,
+        "draining": state.is_draining(),
+        "active_requests": state.task_tracker.active(),
         "circuit_breakers": breakers,
     }))
+}
+
+/// Readiness probe that immediately returns 503 when draining on SIGTERM/SIGINT (LOOM-RUST-007).
+pub async fn readyz(State(state): State<Arc<ProxyState>>) -> Response {
+    if state.is_draining() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "draining",
+                "active_requests": state.task_tracker.active(),
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ready",
+            "redis_connected": state.cache.ping().await,
+        })),
+    )
+        .into_response()
 }
 
 pub async fn metrics_handler(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
@@ -259,16 +471,15 @@ pub async fn metrics_handler(State(state): State<Arc<ProxyState>>, headers: Head
 pub async fn chat_completions(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
-    Json(req): Json<ChatCompletionRequest>,
+    body: Body,
 ) -> Response {
-    let total_start = Instant::now();
     let request_id = headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // 0. Gateway authentication & TenantContext resolution (LOOM-SEC-003)
+    // 0a. Gateway authentication & TenantContext resolution (LOOM-SEC-003)
     let tenant = match state
         .auth
         .authenticate_headers(&headers, KeyRole::Inference)
@@ -283,12 +494,94 @@ pub async fn chat_completions(
         }
     };
 
-    let inflight_guard = InflightGuard::new(Arc::clone(&state.metrics));
-
     let session_id = headers
         .get("x-loom-session-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+
+    let span = tracing::info_span!(
+        "chat_completions",
+        request_id = %request_id,
+        tenant_id = %tenant.tenant_id,
+        session_id = session_id.as_deref().unwrap_or("")
+    );
+
+    chat_completions_inner(state, headers, body, request_id, tenant, session_id)
+        .instrument(span)
+        .await
+}
+
+async fn chat_completions_inner(
+    state: Arc<ProxyState>,
+    headers: HeaderMap,
+    body: Body,
+    request_id: String,
+    tenant: crate::auth::TenantContext,
+    session_id: Option<String>,
+) -> Response {
+    let total_start = Instant::now();
+    let total_deadline =
+        total_start + Duration::from_millis(state.policy.timeouts.total_request_timeout_ms);
+
+    // 0b. Overload shedding / global admission control (LOOM-RUST-008)
+    let concurrency_permit = match Arc::clone(&state.concurrency_limiter).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            state
+                .metrics
+                .requests_rejected_total
+                .with_label_values(&["concurrency_limit"])
+                .inc();
+            let mut resp = openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Gateway concurrency limit exceeded; retry shortly.",
+                "server_overloaded",
+                "overloaded",
+                &request_id,
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return resp;
+        }
+    };
+    let task_guard = state.task_tracker.track();
+    let inflight_guard =
+        InflightGuard::new(Arc::clone(&state.metrics), task_guard, concurrency_permit);
+
+    // 0c. Bounded body read with standardized OpenAI 413 / 400 JSON errors (LOOM-RUST-008, LOOM-RUST-015)
+    let raw_body = match axum::body::to_bytes(body, state.max_body_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            state
+                .metrics
+                .requests_rejected_total
+                .with_label_values(&["body_too_large"])
+                .inc();
+            return openai_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "Request body exceeds maximum allowed size of {} bytes.",
+                    state.max_body_bytes
+                ),
+                "invalid_request_error",
+                "payload_too_large",
+                &request_id,
+            );
+        }
+    };
+
+    let req: ChatCompletionRequest = match serde_json::from_slice(&raw_body) {
+        Ok(r) => r,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("Invalid JSON request payload: {e}"),
+                "invalid_request_error",
+                "invalid_json",
+                &request_id,
+            );
+        }
+    };
 
     // Tenant-scoped session cancellation with server-generated monotonic token ID (LOOM-SEC-004)
     let (cancel_guard, cancelled_prior) = state
@@ -402,10 +695,18 @@ pub async fn chat_completions(
         }
     };
 
-    // 3. Control Plane 3-tier decision cascade
+    // 3. Control Plane 3-tier decision cascade (measured in dedicated decision_latency_ms histogram)
+    let decide_start = Instant::now();
+    let remaining_for_decide = total_deadline.saturating_duration_since(Instant::now());
     let decision = match state
         .router_client
-        .decide(&req, &request_id, force_low_confidence, &cancel_token)
+        .decide(
+            &req,
+            &request_id,
+            force_low_confidence,
+            remaining_for_decide,
+            &cancel_token,
+        )
         .await
     {
         Ok(d) => d,
@@ -416,18 +717,13 @@ pub async fn chat_completions(
                 .requests_total
                 .with_label_values(&["cancelled", "safe_default", cache_status, "499"])
                 .inc();
-            let mut resp = (
+            let mut resp = openai_error_response(
                 status,
-                Json(json!({
-                    "error": {
-                        "message": "request cancelled by newer session request",
-                        "type": "request_cancelled",
-                        "param": null,
-                        "code": "request_cancelled"
-                    }
-                })),
-            )
-                .into_response();
+                "request cancelled by newer session request",
+                "request_cancelled",
+                "request_cancelled",
+                &request_id,
+            );
             attach_loom_headers(
                 resp.headers_mut(),
                 cache_status,
@@ -441,13 +737,13 @@ pub async fn chat_completions(
             return resp;
         }
     };
+    let decision_ms = decide_start.elapsed().as_secs_f64() * 1000.0;
+    state.metrics.decision_latency_ms.observe(decision_ms);
 
     // Degraded security mode enforcement when control plane returned safe_default (LOOM-SEC-001)
     let is_safe_default = decision.decision_source == "safe_default";
     if is_safe_default {
-        // Never allow degraded/unscreened responses to pollute the shared cache.
         cache_status = "BYPASS";
-
         match state.policy.cascade.degraded_security_mode {
             DegradedSecurityMode::StrictRegulated => {
                 let overhead_ms = total_start.elapsed().as_secs_f64() * 1000.0;
@@ -457,18 +753,13 @@ pub async fn chat_completions(
                     .requests_total
                     .with_label_values(&["blocked", "safe_default", "BYPASS", "503"])
                     .inc();
-                let mut resp = (
+                let mut resp = openai_error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({
-                        "error": {
-                            "message": "Control plane unavailable under strict_regulated security policy.",
-                            "type": "service_unavailable",
-                            "param": null,
-                            "code": "control_plane_unavailable"
-                        }
-                    })),
-                )
-                    .into_response();
+                    "Control plane unavailable under strict_regulated security policy.",
+                    "service_unavailable",
+                    "control_plane_unavailable",
+                    &request_id,
+                );
                 attach_loom_headers(
                     resp.headers_mut(),
                     "BYPASS",
@@ -552,15 +843,16 @@ pub async fn chat_completions(
         return resp;
     }
 
-    // Never write degraded safe_default or bypassed/stochastic responses to Redis.
     let should_write_cache = !cache_bypass && !is_safe_default && state.policy.cache.enabled;
 
-    // 4. Upstream forwarding with RAII per-tier circuit breaker + automatic failover
+    // 4. Upstream forwarding with lock-free circuit breaker, retry budget, deadline budget, and zero-clone serialization
+    state.retry_budget.record_request();
+
     let candidates: Vec<String> = build_candidate_chain(&state.policy, &decision.tier)
         .into_iter()
         .filter(|t| tenant.allows_tier(t))
         .collect();
-    let mut last_failed: Option<(String, String)> = None;
+    let mut failed_hops: Vec<(String, String)> = Vec::new();
     let mut upstream_total_ms = 0.0_f64;
 
     let force_status_hdr = if state.allow_test_hooks {
@@ -580,7 +872,26 @@ pub async fn chat_completions(
         None
     };
 
-    for tier in candidates {
+    for (attempt_idx, tier) in candidates.into_iter().enumerate() {
+        // Check end-to-end request deadline budget before each failover hop (LOOM-RUST-006)
+        let now = Instant::now();
+        if now >= total_deadline {
+            state
+                .metrics
+                .upstream_timeouts_total
+                .with_label_values(&[&tier, "total_deadline"])
+                .inc();
+            break;
+        }
+        let remaining_budget = total_deadline.saturating_duration_since(now);
+
+        // On failover retries (attempt_idx > 0), enforce sliding-window retry budget (LOOM-REL-004)
+        if attempt_idx > 0 && !state.retry_budget.try_consume_retry() {
+            state.metrics.retry_budget_exhausted_total.inc();
+            tracing::warn!(%tier, "Retry budget exhausted; halting further failover hops");
+            break;
+        }
+
         let (maybe_permit, cb_state) = state.circuit_breakers.try_acquire(&tier);
         state
             .metrics
@@ -589,7 +900,7 @@ pub async fn chat_completions(
             .set(cb_state.as_metric_value());
 
         let Some(permit) = maybe_permit else {
-            last_failed = Some((tier, "circuit_open".to_string()));
+            failed_hops.push((tier, "circuit_open".to_string()));
             continue;
         };
 
@@ -598,21 +909,35 @@ pub async fn chat_completions(
             continue;
         };
 
-        let mut upstream_req = req.clone();
-        upstream_req.model = tier_cfg.model_id.clone();
-        // Inject stream_options.include_usage=true on streaming requests if absent (LOOM-COST-001)
-        if upstream_req.stream && !upstream_req.extra.contains_key("stream_options") {
-            upstream_req
-                .extra
-                .insert("stream_options".to_string(), json!({"include_usage": true}));
-        }
+        // Per-tier upstream concurrency limit (LOOM-RUST-008)
+        let tier_sem_permit = if let Some(sem) = state.tier_limiters.get(&tier) {
+            match Arc::clone(sem).try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    permit.disarm();
+                    failed_hops.push((tier, "tier_concurrency_full".to_string()));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
 
+        let hop_ttft = Duration::from_millis(
+            tier_cfg
+                .ttft_timeout_ms
+                .unwrap_or(state.policy.timeouts.ttft_timeout_ms),
+        )
+        .min(remaining_budget);
+
+        // Zero-clone borrowed upstream serialization view (LOOM-RUST-009)
+        let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
         let mut req_builder = state
             .http
             .post(&tier_cfg.upstream_url)
             .header("x-loom-target-tier", &tier)
             .header("x-request-id", &request_id)
-            .json(&upstream_req);
+            .json(&upstream_view);
 
         if let Some(ref fs) = force_status_hdr {
             req_builder = req_builder.header("x-mock-force-status", fs);
@@ -624,7 +949,6 @@ pub async fn chat_completions(
         let up_start = Instant::now();
         let send_res = tokio::select! {
             _ = cancel_token.cancelled() => {
-                // Dropping `permit` automatically releases HalfOpen slot (LOOM-RUST-003)
                 drop(permit);
                 let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
                 state
@@ -632,17 +956,13 @@ pub async fn chat_completions(
                     .requests_total
                     .with_label_values(&["cancelled", &decision.decision_source, cache_status, "499"])
                     .inc();
-                let mut resp = (
+                let mut resp = openai_error_response(
                     status,
-                    Json(json!({
-                        "error": {
-                            "message": "request cancelled while awaiting upstream",
-                            "type": "request_cancelled",
-                            "param": null,
-                            "code": "request_cancelled"
-                        }
-                    })),
-                ).into_response();
+                    "request cancelled while awaiting upstream",
+                    "request_cancelled",
+                    "request_cancelled",
+                    &request_id,
+                );
                 attach_loom_headers(
                     resp.headers_mut(),
                     cache_status,
@@ -655,12 +975,12 @@ pub async fn chat_completions(
                 );
                 return resp;
             }
-            res = req_builder.send() => res,
+            res = tokio::time::timeout(hop_ttft, req_builder.send()) => res,
         };
 
         let upstream_resp = match send_res {
-            Ok(r) => r,
-            Err(e) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
                 tracing::warn!(%tier, error = %e, "Upstream transport error; triggering failover");
                 let st = permit.record_failure();
@@ -669,7 +989,24 @@ pub async fn chat_completions(
                     .circuit_breaker_state
                     .with_label_values(&[&tier])
                     .set(st.as_metric_value());
-                last_failed = Some((tier, "transport_error".to_string()));
+                failed_hops.push((tier, "transport_error".to_string()));
+                continue;
+            }
+            Err(_) => {
+                upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
+                tracing::warn!(%tier, "Upstream TTFT header timeout; triggering failover");
+                state
+                    .metrics
+                    .upstream_timeouts_total
+                    .with_label_values(&[&tier, "ttft"])
+                    .inc();
+                let st = permit.record_failure();
+                state
+                    .metrics
+                    .circuit_breaker_state
+                    .with_label_values(&[&tier])
+                    .set(st.as_metric_value());
+                failed_hops.push((tier, "ttft_timeout".to_string()));
                 continue;
             }
         };
@@ -678,7 +1015,6 @@ pub async fn chat_completions(
         let status_u16 = status.as_u16();
         let status_label = status_u16.to_string();
 
-        // Retriable transient upstream errors -> fail over to next tier
         if matches!(status_u16, 429 | 500 | 502 | 503 | 504) {
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
             let st = permit.record_failure();
@@ -687,12 +1023,10 @@ pub async fn chat_completions(
                 .circuit_breaker_state
                 .with_label_values(&[&tier])
                 .set(st.as_metric_value());
-            last_failed = Some((tier, format!("http_{status_u16}")));
+            failed_hops.push((tier, format!("http_{status_u16}")));
             continue;
         }
 
-        // Non-retriable non-2xx (400, 401, 403, 404, 422, etc.): NEVER cache, NEVER record_success,
-        // NEVER override SSE status to 200 (LOOM-RUST-002)!
         if !status.is_success() {
             let st = permit.disarm();
             state
@@ -748,15 +1082,19 @@ pub async fn chat_completions(
         let prompt_est = req.estimate_prompt_tokens();
 
         if req.stream {
-            // Pre-first-byte SSE peek: validate first chunk BEFORE committing HTTP 200 headers
-            // so early stream disconnects or 200-wrapped SSE errors fail over cleanly (LOOM-REL-002).
             let mut byte_stream = upstream_resp.bytes_stream();
             let mut validator = SseStreamValidator::new(state.policy.cache.max_entry_bytes);
             let mut initial_chunks: Vec<Bytes> = Vec::new();
             let mut stream_eof_before_spawn = false;
             let mut early_fail_reason: Option<&'static str> = None;
 
-            let peek_deadline = Duration::from_secs(30);
+            let peek_timeout = Duration::from_millis(
+                tier_cfg
+                    .ttft_timeout_ms
+                    .unwrap_or(state.policy.timeouts.ttft_timeout_ms),
+            )
+            .min(total_deadline.saturating_duration_since(Instant::now()));
+
             while !validator.saw_valid_event() {
                 let next_res = tokio::select! {
                     _ = cancel_token.cancelled() => {
@@ -767,17 +1105,13 @@ pub async fn chat_completions(
                             .requests_total
                             .with_label_values(&["cancelled", &decision.decision_source, cache_status, "499"])
                             .inc();
-                        let mut resp = (
+                        let mut resp = openai_error_response(
                             st_code,
-                            Json(json!({
-                                "error": {
-                                    "message": "request cancelled before first SSE chunk",
-                                    "type": "request_cancelled",
-                                    "param": null,
-                                    "code": "request_cancelled"
-                                }
-                            })),
-                        ).into_response();
+                            "request cancelled before first SSE chunk",
+                            "request_cancelled",
+                            "request_cancelled",
+                            &request_id,
+                        );
                         attach_loom_headers(
                             resp.headers_mut(),
                             cache_status,
@@ -790,7 +1124,7 @@ pub async fn chat_completions(
                         );
                         return resp;
                     }
-                    chunk = tokio::time::timeout(peek_deadline, byte_stream.next()) => chunk,
+                    chunk = tokio::time::timeout(peek_timeout, byte_stream.next()) => chunk,
                 };
 
                 match next_res {
@@ -815,6 +1149,11 @@ pub async fn chat_completions(
                         break;
                     }
                     Err(_) => {
+                        state
+                            .metrics
+                            .upstream_timeouts_total
+                            .with_label_values(&[&tier, "ttft"])
+                            .inc();
                         early_fail_reason = Some("sse_ttft_timeout");
                         break;
                     }
@@ -823,18 +1162,16 @@ pub async fn chat_completions(
 
             if let Some(reason) = early_fail_reason {
                 upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
-                tracing::warn!(%tier, %reason, "Early SSE failure before first valid event; failing over");
                 let st = permit.record_failure();
                 state
                     .metrics
                     .circuit_breaker_state
                     .with_label_values(&[&tier])
                     .set(st.as_metric_value());
-                last_failed = Some((tier, reason.to_string()));
+                failed_hops.push((tier, reason.to_string()));
                 continue;
             }
 
-            // First valid SSE event confirmed — commit success and stream to client!
             let st = permit.record_success();
             state
                 .metrics
@@ -842,13 +1179,7 @@ pub async fn chat_completions(
                 .with_label_values(&[&tier])
                 .set(st.as_metric_value());
 
-            if let Some((from_tier, reason)) = last_failed.take() {
-                state
-                    .metrics
-                    .failover_total
-                    .with_label_values(&[&from_tier, &tier, &reason])
-                    .inc();
-            }
+            flush_failover_hops(&state.metrics, &mut failed_hops, &tier);
 
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
             let overhead_ms =
@@ -874,115 +1205,185 @@ pub async fn chat_completions(
             let metrics_clone = Arc::clone(&state.metrics);
             let cb_clone = Arc::clone(&state.circuit_breakers);
             let token_for_stream = cancel_token.clone();
+            let stream_idle_timeout =
+                Duration::from_millis(state.policy.timeouts.stream_idle_timeout_ms);
+            let client_write_timeout =
+                Duration::from_millis(state.policy.timeouts.client_write_timeout_ms);
+            let stream_span = tracing::Span::current();
 
-            tokio::spawn(async move {
-                // Keep both cancel_guard AND inflight_guard alive until stream terminates!
-                let _guard = cancel_guard;
-                let _inflight = inflight_guard;
-                let mut completed_cleanly = true;
+            tokio::spawn(
+                async move {
+                    let _guard = cancel_guard;
+                    let _inflight = inflight_guard;
+                    let _tier_permit = tier_sem_permit;
+                    let mut completed_cleanly = true;
 
-                // Flush pre-peeked initial chunks first
-                for bytes in initial_chunks {
-                    if tx.send(Ok(bytes)).await.is_err() {
-                        completed_cleanly = false;
-                        break;
+                    for bytes in initial_chunks {
+                        match tokio::time::timeout(client_write_timeout, tx.send(Ok(bytes))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                completed_cleanly = false;
+                                break;
+                            }
+                            Err(_) => {
+                                metrics_clone.slow_consumer_aborts_total.inc();
+                                completed_cleanly = false;
+                                break;
+                            }
+                        }
                     }
-                }
 
-                if completed_cleanly && !stream_eof_before_spawn {
-                    loop {
-                        tokio::select! {
-                            _ = token_for_stream.cancelled() => {
+                    if completed_cleanly && !stream_eof_before_spawn {
+                        loop {
+                            let step_timeout = stream_idle_timeout
+                                .min(total_deadline.saturating_duration_since(Instant::now()));
+                            if step_timeout.is_zero() {
+                                metrics_clone
+                                    .upstream_timeouts_total
+                                    .with_label_values(&[&tier_clone, "total_deadline"])
+                                    .inc();
                                 completed_cleanly = false;
                                 break;
                             }
-                            _ = tx.closed() => {
-                                // Client disconnected — abort upstream immediately!
-                                completed_cleanly = false;
-                                break;
-                            }
-                            maybe_chunk = byte_stream.next() => {
-                                match maybe_chunk {
-                                    Some(Ok(bytes)) => {
-                                        validator.push_chunk(&bytes);
-                                        if validator.saw_error() {
+
+                            tokio::select! {
+                                _ = token_for_stream.cancelled() => {
+                                    completed_cleanly = false;
+                                    break;
+                                }
+                                _ = tx.closed() => {
+                                    // Client disconnected — drop upstream byte_stream immediately (LOOM-REL-003)
+                                    completed_cleanly = false;
+                                    break;
+                                }
+                                maybe_chunk = tokio::time::timeout(step_timeout, byte_stream.next()) => {
+                                    match maybe_chunk {
+                                        Ok(Some(Ok(bytes))) => {
+                                            validator.push_chunk(&bytes);
+                                            if validator.saw_error() {
+                                                metrics_clone.stream_errors_total.inc();
+                                                let st = cb_clone.record_failure(&tier_clone);
+                                                metrics_clone
+                                                    .circuit_breaker_state
+                                                    .with_label_values(&[&tier_clone])
+                                                    .set(st.as_metric_value());
+                                                completed_cleanly = false;
+                                            }
+                                            // Slow-consumer write timeout prevents SSE Slowloris (LOOM-REL-006)
+                                            match tokio::time::timeout(client_write_timeout, tx.send(Ok(bytes))).await {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(_)) => {
+                                                    completed_cleanly = false;
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    metrics_clone.slow_consumer_aborts_total.inc();
+                                                    completed_cleanly = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(Err(e))) => {
                                             metrics_clone.stream_errors_total.inc();
                                             let st = cb_clone.record_failure(&tier_clone);
                                             metrics_clone
                                                 .circuit_breaker_state
                                                 .with_label_values(&[&tier_clone])
                                                 .set(st.as_metric_value());
-                                            completed_cleanly = false;
-                                        }
-                                        if tx.send(Ok(bytes)).await.is_err() {
+                                            let err_evt = format!(
+                                                "event: error\ndata: {}\n\n",
+                                                json!({
+                                                    "error": {
+                                                        "message": format!("upstream stream interrupted: {e}"),
+                                                        "type": "stream_error",
+                                                        "param": null,
+                                                        "code": "upstream_stream_error"
+                                                    }
+                                                })
+                                            );
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(500),
+                                                tx.send(Ok(Bytes::from(err_evt))),
+                                            )
+                                            .await;
                                             completed_cleanly = false;
                                             break;
                                         }
-                                    }
-                                    Some(Err(e)) => {
-                                        // Mid-stream failure: NEVER retry (would corrupt output);
-                                        // emit SSE error event, record CB failure & metric, skip cache.
-                                        metrics_clone.stream_errors_total.inc();
-                                        let st = cb_clone.record_failure(&tier_clone);
-                                        metrics_clone
-                                            .circuit_breaker_state
-                                            .with_label_values(&[&tier_clone])
-                                            .set(st.as_metric_value());
-                                        let err_evt = format!(
-                                            "event: error\ndata: {}\n\n",
-                                            json!({
-                                                "error": {
-                                                    "message": format!("upstream stream interrupted: {e}"),
-                                                    "type": "stream_error",
-                                                    "code": "upstream_stream_error"
-                                                }
-                                            })
-                                        );
-                                        let _ = tx.send(Ok(Bytes::from(err_evt))).await;
-                                        completed_cleanly = false;
-                                        break;
-                                    }
-                                    None => {
-                                        validator.finish();
-                                        break;
+                                        Ok(None) => {
+                                            validator.finish();
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            // Upstream SSE idle timeout (LOOM-RUST-006)
+                                            metrics_clone
+                                                .upstream_timeouts_total
+                                                .with_label_values(&[&tier_clone, "stream_idle"])
+                                                .inc();
+                                            metrics_clone.stream_errors_total.inc();
+                                            let st = cb_clone.record_failure(&tier_clone);
+                                            metrics_clone
+                                                .circuit_breaker_state
+                                                .with_label_values(&[&tier_clone])
+                                                .set(st.as_metric_value());
+                                            let err_evt = format!(
+                                                "event: error\ndata: {}\n\n",
+                                                json!({
+                                                    "error": {
+                                                        "message": "upstream SSE stream idle timeout",
+                                                        "type": "stream_timeout",
+                                                        "param": null,
+                                                        "code": "stream_idle_timeout"
+                                                    }
+                                                })
+                                            );
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(500),
+                                                tx.send(Ok(Bytes::from(err_evt))),
+                                            )
+                                            .await;
+                                            completed_cleanly = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                // Reconcile actual streamed token usage & savings on completion (LOOM-COST-001)
-                let (actual_prompt, actual_completion) = validator.usage_or_estimate(prompt_est);
-                if completed_cleanly
-                    && (actual_completion > 0 || validator.is_complete_and_cacheable())
-                {
-                    let actual_saved = policy_clone.compute_cost_saved_usd(
-                        &tier_clone,
-                        false,
-                        actual_prompt,
-                        actual_completion,
-                    );
-                    metrics_clone.cost_saved_usd_total.inc_by(actual_saved);
-                }
+                    let (actual_prompt, actual_completion) = validator.usage_or_estimate(prompt_est);
+                    if completed_cleanly
+                        && (actual_completion > 0 || validator.is_complete_and_cacheable())
+                    {
+                        let actual_saved = policy_clone.compute_cost_saved_usd(
+                            &tier_clone,
+                            false,
+                            actual_prompt,
+                            actual_completion,
+                        );
+                        metrics_clone.cost_saved_usd_total.inc_by(actual_saved);
+                    }
 
-                // Only cache complete, validated, error-free streams within max_entry_bytes (LOOM-REL-001)
-                if completed_cleanly && should_write_cache && validator.is_complete_and_cacheable()
-                {
-                    let payload = CachedPayload {
-                        tier: tier_clone,
-                        is_stream: true,
-                        json_body: None,
-                        sse_chunks: Some(validator.into_frames()),
-                        prompt_tokens: actual_prompt,
-                        completion_tokens: actual_completion,
-                    };
-                    if let Err(e) = cache_clone.put_full_and_prefix(&keys_clone, &payload).await {
-                        tracing::warn!(error = %e, "Redis SSE cache write failed");
-                        metrics_clone.cache_errors_total.inc();
+                    if completed_cleanly
+                        && should_write_cache
+                        && validator.is_complete_and_cacheable()
+                    {
+                        let payload = CachedPayload {
+                            tier: tier_clone,
+                            is_stream: true,
+                            json_body: None,
+                            sse_chunks: Some(validator.into_frames()),
+                            prompt_tokens: actual_prompt,
+                            completion_tokens: actual_completion,
+                        };
+                        if let Err(e) = cache_clone.put_full_and_prefix(&keys_clone, &payload).await
+                        {
+                            tracing::warn!(error = %e, "Redis SSE cache write failed");
+                            metrics_clone.cache_errors_total.inc();
+                        }
                     }
                 }
-            });
+                .instrument(stream_span),
+            );
 
             let mut resp = Response::builder()
                 .status(status)
@@ -992,7 +1393,6 @@ pub async fn chat_completions(
                 .body(Body::from_stream(ReceiverStream::new(rx)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
-            // Honest streaming headers: do NOT fabricate savings from max_tokens before completion!
             attach_loom_headers(
                 resp.headers_mut(),
                 cache_status,
@@ -1005,9 +1405,42 @@ pub async fn chat_completions(
             );
             return resp;
         } else {
-            let body_bytes = match upstream_resp.bytes().await {
-                Ok(b) => b,
-                Err(e) => {
+            // Cancel-safe & deadline-bounded non-streaming body read (LOOM-REL-003, LOOM-RUST-006)
+            let body_budget = total_deadline.saturating_duration_since(Instant::now());
+            let body_res = tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    drop(permit);
+                    let st_code = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
+                    state
+                        .metrics
+                        .requests_total
+                        .with_label_values(&["cancelled", &decision.decision_source, cache_status, "499"])
+                        .inc();
+                    let mut resp = openai_error_response(
+                        st_code,
+                        "request cancelled while reading upstream body",
+                        "request_cancelled",
+                        "request_cancelled",
+                        &request_id,
+                    );
+                    attach_loom_headers(
+                        resp.headers_mut(),
+                        cache_status,
+                        "cancelled",
+                        &decision.decision_source,
+                        total_start.elapsed().as_secs_f64() * 1000.0,
+                        0.0,
+                        "final",
+                        &request_id,
+                    );
+                    return resp;
+                }
+                res = tokio::time::timeout(body_budget, upstream_resp.bytes()) => res,
+            };
+
+            let body_bytes = match body_res {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => {
                     upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
                     tracing::warn!(%tier, error = %e, "Failed reading upstream response body");
                     let st = permit.record_failure();
@@ -1016,13 +1449,63 @@ pub async fn chat_completions(
                         .circuit_breaker_state
                         .with_label_values(&[&tier])
                         .set(st.as_metric_value());
-                    last_failed = Some((tier, "body_read_error".to_string()));
-                    continue;
+                    // Duplicate-billing guard: do NOT retry after upstream already accepted & returned 200
+                    // unless explicitly opted in via retry_on_body_read_error (LOOM-REL-004).
+                    if state.policy.retry.retry_on_body_read_error {
+                        failed_hops.push((tier, "body_read_error".to_string()));
+                        continue;
+                    } else {
+                        let overhead_ms = (total_start.elapsed().as_secs_f64() * 1000.0
+                            - upstream_total_ms)
+                            .max(0.001);
+                        state
+                            .metrics
+                            .requests_total
+                            .with_label_values(&[
+                                &tier,
+                                &decision.decision_source,
+                                cache_status,
+                                "502",
+                            ])
+                            .inc();
+                        let mut resp = openai_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "Upstream response body interrupted after 200 OK (not retried to prevent duplicate billing).",
+                            "upstream_body_error",
+                            "body_read_error",
+                            &request_id,
+                        );
+                        attach_loom_headers(
+                            resp.headers_mut(),
+                            cache_status,
+                            &tier,
+                            &decision.decision_source,
+                            overhead_ms,
+                            0.0,
+                            "final",
+                            &request_id,
+                        );
+                        return resp;
+                    }
+                }
+                Err(_) => {
+                    upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
+                    state
+                        .metrics
+                        .upstream_timeouts_total
+                        .with_label_values(&[&tier, "body_read"])
+                        .inc();
+                    let st = permit.record_failure();
+                    state
+                        .metrics
+                        .circuit_breaker_state
+                        .with_label_values(&[&tier])
+                        .set(st.as_metric_value());
+                    break;
                 }
             };
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
 
-            // Only record_success AFTER full 2xx response body is received cleanly!
             let st = permit.record_success();
             state
                 .metrics
@@ -1030,13 +1513,7 @@ pub async fn chat_completions(
                 .with_label_values(&[&tier])
                 .set(st.as_metric_value());
 
-            if let Some((from_tier, reason)) = last_failed.take() {
-                state
-                    .metrics
-                    .failover_total
-                    .with_label_values(&[&from_tier, &tier, &reason])
-                    .inc();
-            }
+            flush_failover_hops(&state.metrics, &mut failed_hops, &tier);
 
             let (prompt_tokens, completion_tokens) = extract_usage_tokens(&body_bytes, prompt_est);
             let cost_saved =
@@ -1096,7 +1573,8 @@ pub async fn chat_completions(
         }
     }
 
-    // All candidate tiers exhausted
+    // All candidate tiers exhausted or deadline/retry budget hit
+    flush_failover_hops(&state.metrics, &mut failed_hops, "exhausted");
     let overhead_ms = (total_start.elapsed().as_secs_f64() * 1000.0 - upstream_total_ms).max(0.001);
     state.metrics.proxy_overhead_ms.observe(overhead_ms);
     state
@@ -1110,18 +1588,13 @@ pub async fn chat_completions(
         ])
         .inc();
 
-    let mut resp = (
+    let mut resp = openai_error_response(
         StatusCode::BAD_GATEWAY,
-        Json(json!({
-            "error": {
-                "message": "All upstream inference tiers failed or have open circuits.",
-                "type": "upstream_unavailable",
-                "param": null,
-                "code": "upstream_unavailable"
-            }
-        })),
-    )
-        .into_response();
+        "All upstream inference tiers failed, timed out, or have open circuits.",
+        "upstream_unavailable",
+        "upstream_unavailable",
+        &request_id,
+    );
     attach_loom_headers(
         resp.headers_mut(),
         cache_status,

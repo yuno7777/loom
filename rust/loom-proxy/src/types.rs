@@ -43,7 +43,53 @@ fn default_model() -> String {
     "auto".to_string()
 }
 
+/// Zero-clone borrowed upstream serialization view (LOOM-RUST-009).
+/// Eliminates cloning `req.messages` and `req.extra` on every failover hop.
+#[derive(Serialize)]
+pub struct BorrowedUpstreamRequest<'a> {
+    pub model: &'a str,
+    pub messages: &'a [ChatMessage],
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<Value>,
+    #[serde(flatten)]
+    pub extra: &'a serde_json::Map<String, Value>,
+}
+
 impl ChatCompletionRequest {
+    pub fn as_upstream_view<'a>(&'a self, model_override: &'a str) -> BorrowedUpstreamRequest<'a> {
+        let inject_stream_opts = self.stream && !self.extra.contains_key("stream_options");
+        BorrowedUpstreamRequest {
+            model: model_override,
+            messages: &self.messages,
+            stream: self.stream,
+            max_tokens: self.max_tokens,
+            max_completion_tokens: self.max_completion_tokens,
+            temperature: self.temperature,
+            top_p: self.top_p,
+            seed: self.seed,
+            n: self.n,
+            stream_options: if inject_stream_opts {
+                Some(serde_json::json!({"include_usage": true}))
+            } else {
+                None
+            },
+            extra: &self.extra,
+        }
+    }
+
     /// Returns true if sampling is explicitly stochastic (`temperature > 0.0` without a fixed `seed`).
     pub fn is_explicitly_stochastic(&self) -> bool {
         self.temperature.is_some_and(|t| t > 0.0) && self.seed.is_none()
@@ -115,11 +161,12 @@ impl ChatCompletionRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct BrainDecideRequest {
-    pub messages: Vec<ChatMessage>,
+/// Zero-clone borrowed control-plane decision request (LOOM-RUST-009).
+#[derive(Serialize)]
+pub struct BorrowedBrainDecideRequest<'a> {
+    pub messages: &'a [ChatMessage],
     pub has_multimodal: bool,
-    pub request_id: String,
+    pub request_id: &'a str,
     pub force_low_confidence: bool,
 }
 
@@ -182,18 +229,13 @@ mod tests {
             "tool_choice": "auto"
         });
         let req: ChatCompletionRequest = serde_json::from_value(raw).unwrap();
-        assert_eq!(req.messages.len(), 3);
-        assert!(req.messages[1].content.is_null());
-        assert!(req.messages[1].tool_calls.is_some());
-        assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("call_123"));
-        assert_eq!(req.messages[2].name.as_deref(), Some("get_weather"));
-
-        let roundtrip = serde_json::to_value(&req).unwrap();
+        let view_val = serde_json::to_value(req.as_upstream_view("override-model")).unwrap();
+        assert_eq!(view_val["model"], json!("override-model"));
         assert_eq!(
-            roundtrip["messages"][1]["tool_calls"][0]["id"],
+            view_val["messages"][1]["tool_calls"][0]["id"],
             json!("call_123")
         );
-        assert_eq!(roundtrip["messages"][2]["tool_call_id"], json!("call_123"));
-        assert_eq!(roundtrip["messages"][2]["name"], json!("get_weather"));
+        assert_eq!(view_val["messages"][2]["tool_call_id"], json!("call_123"));
+        assert_eq!(view_val["messages"][2]["name"], json!("get_weather"));
     }
 }

@@ -219,7 +219,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Documentation claims lock-free DashMap circuit breakers, but DashMap uses sharded parking_lot RwLocks and allow_request() calls self.tiers.entry(tier.to_string()), taking an exclusive write lock and heap-allocating a String on every request across only 3 fixed keys. Also uses consecutive failures rather than a failure-rate window, so an 80% failing upstream with occasional successes never opens.",
       "evidence": [
         "rust/loom-proxy/src/circuit_breaker.rs:33-125",
@@ -227,7 +227,7 @@
         "Cargo build output confirming dashmap v6.2.1 compiles with parking_lot v0.12.5"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Pre-allocate an immutable map of TierId -> Arc<AtomicCircuitBreaker> at config load/reload time; pack (state: 2 bits, probes_in_flight: 14 bits, generation/opened_epoch_ms: 48 bits) in an AtomicU64 updated via compare_exchange loops (true lock-free!) paired with an atomic ring-buffer sliding error-rate window (e.g., open if >= min_requests and error_rate >= threshold OR consecutive_failures >= threshold) and configurable half_open_success_threshold.",
       "alternatives_considered": [
         "Read-lock fast path on DashMap::get() (still takes RwLock read lock and requires String key lookup; does not fix sliding failure-rate blind spot)"
@@ -264,14 +264,14 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "reqwest::Client in proxy.rs configures no connect_timeout, no read_timeout, no total upstream request timeout, no pool_idle_timeout, and no TCP keepalive. A stalled/blackholed upstream holds sockets, Tokio tasks, and inflight slots indefinitely.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:35-39, 412-450",
         "rust/loom-proxy/src/config.rs:124 vs configs/routing_policy.yaml:4 (inconsistent brain_timeout_ms default 1500 vs 5000)"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Add configurable per-tier connect_timeout_ms, ttft_timeout_ms (headers/first chunk), stream_idle_timeout_ms (max gap between SSE chunks), total_request_timeout_ms, pool_idle_timeout_secs, and tcp_keepalive_secs; propagate remaining request deadline budget across failover hops and align Rust fallback_default with routing_policy.yaml.",
       "alternatives_considered": [
         "Single flat reqwest::Client::timeout() (breaks long legitimate streaming completions while still being too loose for connect/TTFT stalls)."
@@ -308,14 +308,14 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "axum::serve(listener, app) in both loom-proxy and mock-upstream has no with_graceful_shutdown() signal handler, immediately severing active SSE streams and dropping in-flight responses during rolling deploys or container stops.",
       "evidence": [
         "rust/loom-proxy/src/main.rs:27-29",
         "rust/mock-upstream/src/main.rs:42-44"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Wire tokio::signal (SIGINT + Unix SIGTERM) into axum::serve(...).with_graceful_shutdown(shutdown_signal), flip /readyz to 503 immediately on shutdown start, drain active HTTP/SSE tasks up to LOOM_SHUTDOWN_GRACE_SECS (default 30s) via TaskTracker, and flush pending async Redis writes cleanly.",
       "alternatives_considered": [
         "Let Kubernetes preStop sleep handle draining alone (still drops long-lived SSE streams if binary exits abruptly on SIGTERM)."
@@ -348,14 +348,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom-proxy has no configurable DefaultBodyLimit (silently relying on Axum's 2 MB default\u2014unconfigurable for either small-text DoS protection or legitimate multimodal image/PDF payloads) and no concurrency cap or overload shedding.",
       "evidence": [
         "rust/loom-proxy/src/lib.rs:17-24",
         "rust/loom-proxy/src/proxy.rs:217-223"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Add configurable LOOM_MAX_BODY_BYTES (default 4 MB), LOOM_MAX_CONCURRENT_REQUESTS (owned Semaphore with try_acquire / short queue timeout returning HTTP 503 + Retry-After + OpenAI error JSON), and per-tier upstream concurrency semaphores.",
       "alternatives_considered": [
         "Rely purely on external load balancer limits (cannot distinguish fast cache hits from expensive upstream/control-plane misses)."
@@ -389,7 +389,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "On every cache miss, proxy.rs:409 clones the entire ChatCompletionRequest (including all messages and extra maps) per failover attempt, router_client.rs:57 clones req.messages again, and cache.rs/types.rs double-encodes json_body as an escaped String inside a JSON-serialized CachedPayload.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:409, 616-625",
@@ -398,7 +398,7 @@
         "rust/loom-proxy/src/cache.rs:170, 185, 216-217"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Use borrowed Serialize structs (&[ChatMessage], &str model override) for both BrainDecideRequest and upstream forwarding (zero message clones), and store CachedPayload using a compact binary/length-prefixed header + raw UTF-8 response Bytes (or serde_json::value::RawValue / bincode/postcard envelope) to eliminate JSON string escaping and copying.",
       "alternatives_considered": [
         "Keep serde_json envelope with Box<RawValue> (simpler Redis debuggability while still eliminating double escaping)."
@@ -435,7 +435,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "InflightGuard drops immediately when chat_completions returns a streaming Response (so active SSE streams are invisible in loom_inflight_requests); cancelled 499 paths skip loom_requests_total and emit &tier instead of \"cancelled\" in X-Loom-Tier (violating API_SPECIFICATION.md:21); loom_proxy_overhead_ms buckets stop at 250 ms despite CPU Laya taking 500\u20132,061 ms.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:223, 324-345, 428-448, 525, 590",
@@ -443,7 +443,7 @@
         "docs/API_SPECIFICATION.md:21"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Move InflightGuard into the spawned SSE task so it drops only when the stream closes; emit X-Loom-Tier: cancelled and increment loom_requests_total{status_code=\"499\"} on all cancellation paths; extend histogram buckets up to 5000.0 ms and split loom_proxy_overhead_ms from loom_decision_latency_ms.",
       "alternatives_considered": [
         "Keep single combined histogram (hides whether latency came from Rust proxy vs. ML control plane)."
@@ -1445,14 +1445,14 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "During SSE streaming, the spawned task blocks on byte_stream.next() without selecting on tx.closed(), so a client disconnect during a slow generation pause wastes upstream tokens until the next chunk arrives. Additionally, non-streaming upstream_resp.bytes() (proxy.rs:592) and router_client resp.json() (router_client.rs:77) are NOT wrapped in tokio::select! against cancel_token.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:531-559, 592",
         "rust/loom-proxy/src/router_client.rs:70-84"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Add `_ = tx.closed() => { completed_cleanly = false; break; }` inside the SSE tokio::select! loop so dropping the client TCP stream immediately drops reqwest's upstream byte_stream (closing upstream TCP/HTTP2 stream); wrap upstream_resp.bytes() and router_client resp.json() in tokio::select! with cancel_token.cancelled().",
       "alternatives_considered": [
         "Reduce mpsc channel capacity to 1 (still blocks until upstream emits a chunk if paused)."
@@ -1488,13 +1488,13 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "1) proxy.rs:482 calls record_success before reading non-streaming body_bytes (proxy.rs:592), then calls record_failure and retries on body_read_error\u2014causing duplicate billing if upstream already generated tokens. 2) last_failed overwrites intermediate hops, losing multi-hop failover telemetry. 3) Unlimited failovers under systemic outage amplify load 3x with zero retry budget.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:380, 401, 463, 477, 482-495, 592-606"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Move record_success after full non-streaming body read (or first validated SSE chunk); treat body_read_error as non-retriable by default (or opt-in idempotent retry only) while recording circuit failure; record every failed hop in loom_failover_total; add a sliding-window retry budget (e.g. retries <= 20% of total traffic + min floor) to prevent retry storms during simultaneous multi-provider outages.",
       "alternatives_considered": [
         "Unbounded failover chain walk (causes 3x traffic amplification during correlated cloud outages)."
@@ -3461,13 +3461,13 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "proxy.rs generates/extracts request_id (proxy.rs:225-229) and sends it upstream, but NEVER echoes X-Request-Id back to the client, never binds it to a tracing::Span across async tasks/SSE streams, and returns non-standard error JSON missing OpenAI's param/code fields.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:225-229, 326-345, 356-376, 674-692"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Echo X-Request-Id on every HTTP response (including 200, 400, 401, 429, 499, 502, 503), instrument handlers and spawned SSE tasks with a structured tracing::info_span!(request_id, tenant_id, session_id), and standardize all gateway-generated errors to exact OpenAI {error: {message, type, param, code}} JSON.",
       "alternatives_considered": [
         "Leave error bodies ad-hoc (breaks OpenAI SDK error parsers expecting error.code and error.param)."
@@ -3722,13 +3722,13 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M1b",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "In proxy.rs:545, `tx.send(Ok(bytes)).await` waits indefinitely when a slow or malicious client stops reading its TCP socket once the 32-slot channel fills, pinning upstream LLM connections, memory buffers, and concurrency slots forever.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:517, 545-548"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Wrap `tx.send(...)` in `tokio::time::timeout(client_write_timeout)` (configurable, default 15s); on timeout, abort upstream stream immediately, skip caching, release `InflightGuard`, and increment `loom_slow_consumer_aborts_total`.",
       "alternatives_considered": [
         "Unbounded mpsc channel (causes OOM under slow clients)."
