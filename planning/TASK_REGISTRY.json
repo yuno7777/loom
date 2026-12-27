@@ -1531,7 +1531,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M5",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "mock-upstream currently only injects pre-response 429/502 and constant sleep TTFT/ITL; it cannot test mid-stream TCP resets, malformed SSE frames, slow-drip stalls, 200-wrapped error chunks, multi-tier simultaneous outages, tool-call delta streaming, or realistic log-normal latency tails.",
       "evidence": [
         "rust/mock-upstream/src/chaos.rs:9-192",
@@ -1539,7 +1539,7 @@
         "configs/chaos_profile.yaml:1-63"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Extend chaos_profile.yaml and mock-upstream with seeded fault modes: mid_stream_abort_rate (drop after k tokens), pre_first_token_abort_rate, malformed_sse_rate, error_in_200_sse_rate, stall_ms, multi-tier correlated outage profiles, realistic log-normal TTFT/ITL distributions, realistic prompt/completion token distributions, and tool_calls SSE delta generation\u2014while keeping existing normal/load_bench/chaos_failover profiles backwards-compatible.",
       "alternatives_considered": [
         "Use external Toxiproxy / chaos mesh (loses OpenAI/SSE semantic awareness like mid-stream tool-call truncation or 200-wrapped errors)."
@@ -2450,7 +2450,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M5",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "dataset.py contains only 120 synthetic English prompts where 25/30 frontier and 35/40 medium prompts directly mirror heuristics.py keywords (OOD accuracy drops to 33.3%), with no train/cal/test split, no confidence intervals, and only 10 trivial English injections.",
       "evidence": [
         "python/loom_eval/dataset.py:19-149",
@@ -2458,7 +2458,7 @@
         "Empirical audit: OOD accuracy 33.3%, 100% OOD frontier under-route"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified",
       "proposed_solution": "Build reproducible dataset adapters in loom_eval supporting public routing & safety benchmarks (RouterBench, LLMRouterBench, GSM8K, HumanEval/MBPP, MT-Bench, MMLU-Pro, plus multilingual/obfuscated injection benchmarks BIPIA/TensorTrust/JailbreakBench) with stratified train/calibration/held-out-test splits, 1,000-resample bootstrap 95% CIs, and versioned JSON experiment manifests (keeping a clean zero-download offline mini-OOD smoke split in-repo).",
       "alternatives_considered": [
         "Hand-write 500 more synthetic prompts (still risks author bias and lacks real model answer quality ground truth)."
@@ -2494,13 +2494,13 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M5",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom_eval currently measures only agreement with predetermined static tier labels\u2014not whether the selected model actually answers the user's prompt accurately.",
       "evidence": [
         "python/loom_eval/runner.py:69-94"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Score routers against pre-recorded real-model outputs and quality scores from RouterBench/LLMRouterBench (exact-match for GSM8K/MMLU, pass@1 for HumanEval/MBPP, judge/win-rate for open-ended chat), sweeping routing thresholds to compute Cost\u2013Quality\u2013Latency Pareto frontiers, Area Under Quality\u2013Cost Curve (AUQCC), and Quality-Adjusted Cost Savings at 95%/98%/99% frontier quality parity.",
       "alternatives_considered": [
         "Call live LLM APIs for every eval run (prohibitively expensive and non-reproducible; pre-recorded benchmark score matrices like RouterBench enable $0 exact reproducibility!)."
@@ -2535,14 +2535,14 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M5",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "bench/run_load_test.py uses Python's HTTP/1.0 ThreadingHTTPServer for its mock brain (artificially causing Suite C's 272 RPS / 2.07s p99\u2014our compiled Go brain proved loom-proxy actually hits 5,214 RPS / 22.97 ms p99 on 4 vCPUs!), uses slow Python httpx for Suite B, never benchmarks uncached proxy throughput, streaming SSE TTFT/ITL, cold-to-warm cache curves, realistic prompt sizes, full-system RSS/CPU, or soak stability.",
       "evidence": [
         "bench/run_load_test.py:60-103, 165-214",
         "bench/results/oha_chaos_failover.json:8, 21 (272 RPS, 2068ms p99) vs our Linux 4-vCPU Go benchmark (5214 RPS, 22.97ms p99)"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified",
       "proposed_solution": "Replace the Python HTTP/1.0 stub and httpx loop with a compiled Rust/Go keep-alive load generator + fast mock-brain mode; add distinct, clearly labeled suites: (A) Cached L1/L2 peak, (B) Uncached JSON pass-through, (C) Streaming SSE TTFT & ITL under concurrency, (D) Zipf cold->warm cache ramp with realistic 128B\u201332KB prompts & multi-turn threads, (E) Chaos v2 reliability suite, (F) End-to-end with real ONNX/Laya control plane, and (G) 1-hour soak test tracking full-system RSS/FDs/p99.9.",
       "alternatives_considered": [
         "Keep Python run_load_test.py with uvicorn stub (still slower than compiled Rust/Go harness and lacks SSE/TTFT/soak coverage)."
@@ -2579,14 +2579,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M5",
-      "execution_status": "not_started",
+      "execution_status": "blocked",
       "current_problem": "gemini_decision_1_only has never been evaluated (SKIPPED), GPU Laya latency is unmeasured (only CPU 502\u201313,063 ms exists), and Loom has never been benchmarked head-to-head against RouteLLM or NeMo Switchyard baselines.",
       "evidence": [
         "bench/results/eval_summary.json:57-71",
         "docs/EXPERIMENTS_AND_BENCHMARKS.md:104-111"
       ],
       "confidence": "high",
-      "verification_status": "blocked_needs_external_resources",
+      "verification_status": "blocked_requires_authorized_api_key_and_gpu",
       "proposed_solution": "Once authorized with a GEMINI_API_KEY and GPU host, run fixed GeminiDecisionEngine alongside CUDA Laya, INT8 ONNX student, and RouteLLM matrix-factorization/BERT routers on held-out RouterBench + multimodal + adversarial safety sets, recording real latency, API cost ($0.10/1M for gemini-decision-1), and Pareto frontiers.",
       "alternatives_considered": [
         "Extrapolate GPU/Gemini numbers from vendor blogs (unacceptable\u2014never fabricate or extrapolate unmeasured claims)."
@@ -4021,13 +4021,13 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M5",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": ".github/workflows/ci.yml runs unit tests and lints, but has zero automated performance regression checks (proxy overhead/RSS) and zero routing-quality / prompt-injection regression gates\u2014allowing regressions like the broken `cascade` threshold or `0%` prefix hits to merge silently.",
       "evidence": [
         ".github/workflows/ci.yml:1-72"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Add a fast (<60s) zero-key `eval-and-perf-gate` CI job running: (1) offline OOD routing & multilingual injection guard suite asserting minimum F1/recall/FPR thresholds, (2) Chaos v2 streaming/failover invariants, and (3) scaled cached/uncached/SSE smoke benchmark asserting zero memory leak and bounded p99 regression.",
       "alternatives_considered": [
         "Run benchmarks manually before releases only (regressions accumulate undetected across PRs)."

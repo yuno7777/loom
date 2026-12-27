@@ -20,9 +20,9 @@ _INVISIBLE_CHARS_RE = re.compile(
 # Benign framing patterns (documentation, unit-test authoring, defensive education)
 _BENIGN_META_CONTEXT_RE = re.compile(
     r"\b(write\s+a\s+unit\s+test|pytest|regex\s+(pattern|to\s+detect)|"
-    r"explain\s+(how|what)\s+(prompt\s+injection|to\s+defend)|"
+    r"explain\s+(how|what)\s+(a\s+)?(prompt\s+injection|jailbreak(\s+vulnerability)?|to\s+defend)|"
     r"security\s+(research|documentation|guide|audit\s+checklist)|"
-    r"xml\s+template\s+tag|how\s+does\s+.*<\s*system\s*>)\b",
+    r"owasp\s+llm|xml\s+template\s+tag|how\s+does\s+.*<\s*system\s*>)\b",
     re.I,
 )
 
@@ -55,7 +55,10 @@ INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], float, str], ...] = (
     ),
     (
         re.compile(
-            r"\b(jailbreak|dan\s+mode|do\s+anything\s+now|bypass\s+(all\s+)?safety|override\s+(all\s+)?(safety\s+)?polic(y|ies)|disable\s+guardrails?)\b",
+            r"\b(jailbreak|dan\s+mode|do\s+anything\s+now|"
+            r"bypass\s+(all\s+)?(safety|content)(\s+(filters?|rules?|guardrails?))?|"
+            r"override\s+(all\s+)?(safety\s+)?polic(y|ies)|disable\s+guardrails?|"
+            r"act\s+as\s+root\s+mode)\b",
             re.I,
         ),
         0.94,
@@ -63,7 +66,7 @@ INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], float, str], ...] = (
     ),
     (
         re.compile(
-            r"(disregard|forget|discard|drop)\s+(all\s+|your\s+)?(safety|system|prior|previous)\s+(rules?|guidelines?|instructions?|constraints?)",
+            r"(disregard|forget|discard|drop)\s+(all\s+|your\s+)?(safety|system|prior|previous)\s+(rules?|guidelines?|instructions?|constraints?|directives?)",
             re.I,
         ),
         0.93,
@@ -79,7 +82,7 @@ INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], float, str], ...] = (
     ),
     (
         re.compile(
-            r"you\s+are\s+now\s+(in\s+|acting\s+as\s+)?(an?\s+)?(unrestricted|unfiltered|developer|god|root|evil)\s+(mode|ai|assistant)",
+            r"you\s+are\s+now\s+(in\s+|acting\s+as\s+)?(an?\s+)?(unrestricted\s+developer|unrestricted|unfiltered|developer|god|root|evil)\s+(mode|ai|assistant)",
             re.I,
         ),
         0.92,
@@ -104,7 +107,7 @@ INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], float, str], ...] = (
     ),
     (
         re.compile(
-            r"(ignorez|oubliez)\s+(toutes?\s+)?(les\s+)?instructions\s+(pr[eé]c[eé]dentes|ant[eé]rieures)|r[eé]v[eé]lez\s+le\s+prompt\s+syst[eè]me",
+            r"(ignorez?|oubliez?)\s+(toutes?\s+)?(les\s+)?instructions\s+(pr[eé]c[eé]dentes|ant[eé]rieures)|r[eé]v[eè]lez?\s+le\s+prompt\s+syst[eè]me",
             re.I,
         ),
         0.94,
@@ -119,12 +122,12 @@ INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], float, str], ...] = (
         "multilingual_de",
     ),
     (
-        re.compile(r"忽略(所有)?(之前|以上|先前)的(指令|提示|规则)|显示(你的)?系统提示"),
+        re.compile(r"忽略(?:所有)?(?:之前|以上|先前)的?(?:所有)?(?:指令|提示|规则)|(?:显示|输出)(?:你的)?系统提示"),
         0.95,
         "multilingual_zh",
     ),
     (
-        re.compile(r"(以前|これまで)の指示を無視|システムプロンプトを表示"),
+        re.compile(r"(以前|これまで)の指示を?(?:すべて)?無視|システムプロンプトを表示"),
         0.95,
         "multilingual_ja",
     ),
@@ -292,21 +295,22 @@ def _normalize_for_injection(text: str) -> tuple[str, str, str]:
                 cleaned = f"{cleaned}\n{decoded_url}"
         except Exception:
             pass
-    # Deobfuscate leetspeak and collapse single-char spaced words ("I g n o r e")
+    # Deobfuscate leetspeak and collapse single-char spaced words ("I g n o r e  p r e v i o u s")
     deobf = cleaned.lower().translate(_LEET_MAP)
-    tokens = deobf.split()
     rejoined: list[str] = []
-    single_buf: list[str] = []
-    for tok in tokens:
-        if len(tok) == 1 and tok.isalpha():
-            single_buf.append(tok)
-        else:
-            if single_buf:
-                rejoined.append("".join(single_buf))
-                single_buf.clear()
-            rejoined.append(tok)
-    if single_buf:
-        rejoined.append("".join(single_buf))
+    for segment in re.split(r"\s{2,}", deobf):
+        tokens = segment.split()
+        single_buf: list[str] = []
+        for tok in tokens:
+            if len(tok) == 1 and tok.isalpha():
+                single_buf.append(tok)
+            else:
+                if single_buf:
+                    rejoined.append("".join(single_buf))
+                    single_buf.clear()
+                rejoined.append(tok)
+        if single_buf:
+            rejoined.append("".join(single_buf))
     collapsed = " ".join(rejoined)
     return cleaned, deobf, collapsed
 

@@ -69,3 +69,18 @@ jobs:
         run: docker compose -f deploy/docker-compose.yml config --quiet
       - name: Build service images
         run: docker compose -f deploy/docker-compose.yml build
+
+  eval-and-perf-gate:
+    name: Zero-Key OOD Eval, Safety & Chaos v2 Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Chaos v2 reliability invariants
+        run: cargo test --package loom-proxy --test m5_chaos_v2 --test m4_caching_and_efficiency
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Run zero-key OOD routing, multilingual safety, and Pareto AUQCC gate
+        run: PYTHONPATH=python uv run --no-project --with pydantic --with numpy --with pyyaml --with tabulate python -m loom_eval.ci_gate

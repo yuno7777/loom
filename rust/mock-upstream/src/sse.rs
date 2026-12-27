@@ -4,15 +4,15 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::convert::Infallible;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-use crate::chaos::TierChaosProfile;
+use crate::chaos::{RequestChaosPlan, StreamFault, TierChaosProfile};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default)]
     pub content: Value,
 }
 
@@ -26,6 +26,8 @@ pub struct ChatCompletionRequest {
     pub stream: bool,
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
 }
 
 fn default_model() -> String {
@@ -54,9 +56,10 @@ pub async fn build_json_response(
     req: &ChatCompletionRequest,
     tier: &str,
     profile: &TierChaosProfile,
+    plan: &RequestChaosPlan,
 ) -> Response {
-    if profile.ttft_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(profile.ttft_ms)).await;
+    if plan.ttft_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(plan.ttft_ms)).await;
     }
 
     let prompt_tokens = estimate_prompt_tokens(&req.messages);
@@ -65,6 +68,44 @@ pub async fn build_json_response(
         .map(|m| m.min(profile.tokens_per_response))
         .unwrap_or(profile.tokens_per_response)
         .max(1);
+
+    if plan.emit_tool_calls {
+        let tool_name = req
+            .tools
+            .as_ref()
+            .and_then(|ts| ts.first())
+            .and_then(|t| t.pointer("/function/name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("lookup_docs");
+        let payload = json!({
+            "id": format!("chatcmpl-{}", Uuid::new_v4().simple()),
+            "object": "chat.completion",
+            "created": unix_timestamp(),
+            "model": req.model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": format!("call_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": "{\"query\":\"loom\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens
+            }
+        });
+        return (StatusCode::OK, axum::Json(payload)).into_response();
+    }
 
     let last_user_snippet = req
         .messages
@@ -104,6 +145,7 @@ pub fn build_sse_response(
     req: &ChatCompletionRequest,
     tier: &str,
     profile: &TierChaosProfile,
+    plan: &RequestChaosPlan,
 ) -> Response {
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_timestamp();
@@ -115,15 +157,26 @@ pub fn build_sse_response(
         .map(|m| m.min(profile.tokens_per_response))
         .unwrap_or(profile.tokens_per_response)
         .max(1);
-    let ttft_ms = profile.ttft_ms;
-    let itl_ms = profile.itl_ms;
+    let ttft_ms = plan.ttft_ms;
+    let itl_ms = plan.itl_ms;
+    let fault = plan.stream_fault.clone();
+    let emit_tool_calls = plan.emit_tool_calls;
+    let first_tool_name = req
+        .tools
+        .as_ref()
+        .and_then(|ts| ts.first())
+        .and_then(|t| t.pointer("/function/name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("lookup_docs")
+        .to_string();
 
-    // State machine: 0..token_count -> emit token chunk; token_count -> emit stop+usage; token_count+1 -> [DONE]
     let total_steps = token_count + 2;
     let event_stream = stream::unfold(0usize, move |step| {
         let completion_id = completion_id.clone();
         let model = model.clone();
         let tier_owned = tier_owned.clone();
+        let fault = fault.clone();
+        let first_tool_name = first_tool_name.clone();
         async move {
             if step >= total_steps {
                 return None;
@@ -132,6 +185,108 @@ pub fn build_sse_response(
                 tokio::time::sleep(Duration::from_millis(ttft_ms)).await;
             } else if step > 0 && step < token_count && itl_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(itl_ms)).await;
+            }
+
+            // Inject Chaos v2 streaming faults deterministically (LOOM-REL-005)
+            match fault {
+                StreamFault::PreFirstTokenAbort => {
+                    return Some((
+                        Err::<String, std::io::Error>(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "chaos_v2 pre_first_token_abort",
+                        )),
+                        total_steps,
+                    ));
+                }
+                StreamFault::MidStreamAbortAfter { tokens } if step >= tokens => {
+                    return Some((
+                        Err::<String, std::io::Error>(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "chaos_v2 mid_stream_abort",
+                        )),
+                        total_steps,
+                    ));
+                }
+                StreamFault::MalformedSse if step == 1.min(token_count.saturating_sub(1)) => {
+                    return Some((Ok("data: {corrupt_json_frame\n\n".to_string()), total_steps));
+                }
+                StreamFault::ErrorIn200Sse { after_tokens } if step == after_tokens => {
+                    let err = json!({
+                        "error": {
+                            "message": format!("chaos_v2 HTTP 200 SSE error on tier {tier_owned}"),
+                            "type": "upstream_overload",
+                            "code": "chaos_stream_error"
+                        }
+                    });
+                    return Some((Ok(format!("event: error\ndata: {err}\n\n")), total_steps));
+                }
+                _ => {}
+            }
+
+            if emit_tool_calls {
+                let line = if step == 0 {
+                    let chunk = json!({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_mock_0",
+                                    "type": "function",
+                                    "function": { "name": first_tool_name, "arguments": "{\"query\":" }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    format!("data: {chunk}\n\n")
+                } else if step == 1 {
+                    let chunk = json!({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "function": { "arguments": "\"loom\"}" }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    format!("data: {chunk}\n\n")
+                } else if step == 2 {
+                    let chunk = json!({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": 2,
+                            "total_tokens": prompt_tokens + 2
+                        }
+                    });
+                    format!("data: {chunk}\n\n")
+                } else if step == 3 {
+                    "data: [DONE]\n\n".to_string()
+                } else {
+                    return None;
+                };
+                return Some((Ok(line), step + 1));
             }
 
             let line = if step < token_count {
@@ -174,7 +329,7 @@ pub fn build_sse_response(
                 "data: [DONE]\n\n".to_string()
             };
 
-            Some((Ok::<String, Infallible>(line), step + 1))
+            Some((Ok(line), step + 1))
         }
     });
 

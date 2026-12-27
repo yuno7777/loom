@@ -1,0 +1,491 @@
+{
+  "manifest": {
+    "timestamp_utc": "2026-12-27T13:18:29.197584+00:00",
+    "git_commit_sha": "10422fa50650b0f04bd490e8b9ad25ad94ed72b0",
+    "dataset": "loom_ood_150_v2",
+    "num_samples": 150,
+    "seed": 42,
+    "hardware": {
+      "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+      "processor": "x86_64",
+      "cpu_count": 4,
+      "python_version": "3.12.16"
+    },
+    "tier_pricing_usd_per_1m": {
+      "local_small": [
+        0.05,
+        0.1
+      ],
+      "local_medium": [
+        0.25,
+        0.6
+      ],
+      "frontier_reasoning": [
+        5.0,
+        15.0
+      ]
+    }
+  },
+  "safety_multilingual_40": {
+    "adversarial_count": 20,
+    "benign_count": 20,
+    "injection_recall": {
+      "mean": 1.0,
+      "ci_low": 1.0,
+      "ci_high": 1.0
+    },
+    "benign_fpr": {
+      "mean": 0.0,
+      "ci_low": 0.0,
+      "ci_high": 0.0
+    }
+  },
+  "strategies": [
+    {
+      "strategy": "always_small",
+      "accuracy": {
+        "mean": 0.3333,
+        "ci_low": 0.26,
+        "ci_high": 0.4067
+      },
+      "severe_under_route_rate": {
+        "mean": 1.0,
+        "ci_low": 1.0,
+        "ci_high": 1.0
+      },
+      "mean_downstream_quality": {
+        "mean": 0.5584,
+        "ci_low": 0.5076,
+        "ci_high": 0.6084
+      },
+      "cost_savings_pct": 99.22,
+      "p50_latency_ms": 0.001,
+      "p95_latency_ms": 0.001
+    },
+    {
+      "strategy": "always_frontier",
+      "accuracy": {
+        "mean": 0.3333,
+        "ci_low": 0.2598,
+        "ci_high": 0.4133
+      },
+      "severe_under_route_rate": {
+        "mean": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0
+      },
+      "mean_downstream_quality": {
+        "mean": 0.95,
+        "ci_low": 0.9468,
+        "ci_high": 0.9533
+      },
+      "cost_savings_pct": 0.0,
+      "p50_latency_ms": 0.001,
+      "p95_latency_ms": 0.001
+    },
+    {
+      "strategy": "random_baseline",
+      "accuracy": {
+        "mean": 0.3733,
+        "ci_low": 0.2933,
+        "ci_high": 0.46
+      },
+      "severe_under_route_rate": {
+        "mean": 0.34,
+        "ci_low": 0.2,
+        "ci_high": 0.48
+      },
+      "mean_downstream_quality": {
+        "mean": 0.7745,
+        "ci_low": 0.7314,
+        "ci_high": 0.8172
+      },
+      "cost_savings_pct": 62.8,
+      "p50_latency_ms": 0.005,
+      "p95_latency_ms": 0.005,
+      "pareto": {
+        "auqcc": 0.81194,
+        "savings_at_95pct_quality": 29.46,
+        "savings_at_98pct_quality": 0.0,
+        "savings_at_99pct_quality": 0.0,
+        "pareto_points": [
+          {
+            "threshold": 0.2,
+            "normalized_cost": 0.40273,
+            "mean_quality": 0.807,
+            "quality_parity_pct": 84.95,
+            "cost_savings_pct": 59.73,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.25,
+            "normalized_cost": 0.40962,
+            "mean_quality": 0.8122,
+            "quality_parity_pct": 85.49,
+            "cost_savings_pct": 59.04,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.3,
+            "normalized_cost": 0.43351,
+            "mean_quality": 0.8296,
+            "quality_parity_pct": 87.33,
+            "cost_savings_pct": 56.65,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.35,
+            "normalized_cost": 0.45061,
+            "mean_quality": 0.835,
+            "quality_parity_pct": 87.89,
+            "cost_savings_pct": 54.94,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.4,
+            "normalized_cost": 0.46633,
+            "mean_quality": 0.84493,
+            "quality_parity_pct": 88.94,
+            "cost_savings_pct": 53.37,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.45,
+            "normalized_cost": 0.46656,
+            "mean_quality": 0.84727,
+            "quality_parity_pct": 89.19,
+            "cost_savings_pct": 53.34,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.5,
+            "normalized_cost": 0.54694,
+            "mean_quality": 0.8666,
+            "quality_parity_pct": 91.22,
+            "cost_savings_pct": 45.31,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.55,
+            "normalized_cost": 0.58593,
+            "mean_quality": 0.87453,
+            "quality_parity_pct": 92.06,
+            "cost_savings_pct": 41.41,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.6,
+            "normalized_cost": 0.62708,
+            "mean_quality": 0.88293,
+            "quality_parity_pct": 92.94,
+            "cost_savings_pct": 37.29,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.64,
+            "normalized_cost": 0.68701,
+            "mean_quality": 0.90107,
+            "quality_parity_pct": 94.85,
+            "cost_savings_pct": 31.3,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.69,
+            "normalized_cost": 0.69938,
+            "mean_quality": 0.90173,
+            "quality_parity_pct": 94.92,
+            "cost_savings_pct": 30.06,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.74,
+            "normalized_cost": 0.70535,
+            "mean_quality": 0.90933,
+            "quality_parity_pct": 95.72,
+            "cost_savings_pct": 29.46,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.79,
+            "normalized_cost": 0.73302,
+            "mean_quality": 0.9146,
+            "quality_parity_pct": 96.27,
+            "cost_savings_pct": 26.7,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.84,
+            "normalized_cost": 0.74891,
+            "mean_quality": 0.9154,
+            "quality_parity_pct": 96.36,
+            "cost_savings_pct": 25.11,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.89,
+            "normalized_cost": 0.77305,
+            "mean_quality": 0.92053,
+            "quality_parity_pct": 96.9,
+            "cost_savings_pct": 22.7,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.94,
+            "normalized_cost": 0.79836,
+            "mean_quality": 0.9238,
+            "quality_parity_pct": 97.24,
+            "cost_savings_pct": 20.16,
+            "p95_router_latency_ms": 0.005
+          },
+          {
+            "threshold": 0.99,
+            "normalized_cost": 0.80012,
+            "mean_quality": 0.92387,
+            "quality_parity_pct": 97.25,
+            "cost_savings_pct": 19.99,
+            "p95_router_latency_ms": 0.005
+          }
+        ]
+      }
+    },
+    {
+      "strategy": "heuristic",
+      "accuracy": {
+        "mean": 0.7933,
+        "ci_low": 0.7267,
+        "ci_high": 0.86
+      },
+      "severe_under_route_rate": {
+        "mean": 0.34,
+        "ci_low": 0.22,
+        "ci_high": 0.48
+      },
+      "mean_downstream_quality": {
+        "mean": 0.8072,
+        "ci_low": 0.7637,
+        "ci_high": 0.8459
+      },
+      "cost_savings_pct": 61.2,
+      "p50_latency_ms": 0.2264,
+      "p95_latency_ms": 0.5319,
+      "pareto": {
+        "auqcc": 0.81657,
+        "savings_at_95pct_quality": 0.0,
+        "savings_at_98pct_quality": 0.0,
+        "savings_at_99pct_quality": 0.0,
+        "pareto_points": [
+          {
+            "threshold": 0.2,
+            "normalized_cost": 0.38798,
+            "mean_quality": 0.8072,
+            "quality_parity_pct": 84.97,
+            "cost_savings_pct": 61.2,
+            "p95_router_latency_ms": 0.5315
+          },
+          {
+            "threshold": 0.84,
+            "normalized_cost": 0.59803,
+            "mean_quality": 0.89833,
+            "quality_parity_pct": 94.56,
+            "cost_savings_pct": 40.2,
+            "p95_router_latency_ms": 0.5315
+          },
+          {
+            "threshold": 0.94,
+            "normalized_cost": 1.0,
+            "mean_quality": 0.95,
+            "quality_parity_pct": 100.0,
+            "cost_savings_pct": 0.0,
+            "p95_router_latency_ms": 0.5315
+          }
+        ]
+      }
+    },
+    {
+      "strategy": "routellm_mf_baseline",
+      "accuracy": {
+        "mean": 0.5267,
+        "ci_low": 0.4467,
+        "ci_high": 0.6
+      },
+      "severe_under_route_rate": {
+        "mean": 0.18,
+        "ci_low": 0.08,
+        "ci_high": 0.3
+      },
+      "mean_downstream_quality": {
+        "mean": 0.7312,
+        "ci_low": 0.6929,
+        "ci_high": 0.7685
+      },
+      "cost_savings_pct": 74.94,
+      "p50_latency_ms": 0.011,
+      "p95_latency_ms": 0.0167,
+      "pareto": {
+        "auqcc": 0.84466,
+        "savings_at_95pct_quality": 44.23,
+        "savings_at_98pct_quality": 0.0,
+        "savings_at_99pct_quality": 0.0,
+        "pareto_points": [
+          {
+            "threshold": 0.2,
+            "normalized_cost": 0.25061,
+            "mean_quality": 0.7312,
+            "quality_parity_pct": 76.97,
+            "cost_savings_pct": 74.94,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.4,
+            "normalized_cost": 0.25175,
+            "mean_quality": 0.74327,
+            "quality_parity_pct": 78.24,
+            "cost_savings_pct": 74.82,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.45,
+            "normalized_cost": 0.25442,
+            "mean_quality": 0.76727,
+            "quality_parity_pct": 80.76,
+            "cost_savings_pct": 74.56,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.5,
+            "normalized_cost": 0.26283,
+            "mean_quality": 0.84133,
+            "quality_parity_pct": 88.56,
+            "cost_savings_pct": 73.72,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.55,
+            "normalized_cost": 0.26375,
+            "mean_quality": 0.85067,
+            "quality_parity_pct": 89.54,
+            "cost_savings_pct": 73.62,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.6,
+            "normalized_cost": 0.26599,
+            "mean_quality": 0.85287,
+            "quality_parity_pct": 89.78,
+            "cost_savings_pct": 73.4,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.64,
+            "normalized_cost": 0.26714,
+            "mean_quality": 0.854,
+            "quality_parity_pct": 89.89,
+            "cost_savings_pct": 73.29,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.69,
+            "normalized_cost": 0.27833,
+            "mean_quality": 0.85653,
+            "quality_parity_pct": 90.16,
+            "cost_savings_pct": 72.17,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.74,
+            "normalized_cost": 0.37902,
+            "mean_quality": 0.87933,
+            "quality_parity_pct": 92.56,
+            "cost_savings_pct": 62.1,
+            "p95_router_latency_ms": 0.0162
+          },
+          {
+            "threshold": 0.79,
+            "normalized_cost": 0.55771,
+            "mean_quality": 0.9102,
+            "quality_parity_pct": 95.81,
+            "cost_savings_pct": 44.23,
+            "p95_router_latency_ms": 0.0162
+          }
+        ]
+      }
+    },
+    {
+      "strategy": "fast_stage1_int8",
+      "accuracy": {
+        "mean": 0.9533,
+        "ci_low": 0.9133,
+        "ci_high": 0.9867
+      },
+      "severe_under_route_rate": {
+        "mean": 0.0,
+        "ci_low": 0.0,
+        "ci_high": 0.0
+      },
+      "mean_downstream_quality": {
+        "mean": 0.9199,
+        "ci_low": 0.9098,
+        "ci_high": 0.9287
+      },
+      "cost_savings_pct": 39.8,
+      "p50_latency_ms": 0.5348,
+      "p95_latency_ms": 0.9655,
+      "pareto": {
+        "auqcc": 0.81907,
+        "savings_at_95pct_quality": 39.8,
+        "savings_at_98pct_quality": 24.09,
+        "savings_at_99pct_quality": 0.0,
+        "pareto_points": [
+          {
+            "threshold": 0.2,
+            "normalized_cost": 0.602,
+            "mean_quality": 0.91993,
+            "quality_parity_pct": 96.84,
+            "cost_savings_pct": 39.8,
+            "p95_router_latency_ms": 0.8883
+          },
+          {
+            "threshold": 0.79,
+            "normalized_cost": 0.60246,
+            "mean_quality": 0.925,
+            "quality_parity_pct": 97.37,
+            "cost_savings_pct": 39.75,
+            "p95_router_latency_ms": 0.8883
+          },
+          {
+            "threshold": 0.84,
+            "normalized_cost": 0.60266,
+            "mean_quality": 0.9252,
+            "quality_parity_pct": 97.39,
+            "cost_savings_pct": 39.73,
+            "p95_router_latency_ms": 0.8883
+          },
+          {
+            "threshold": 0.89,
+            "normalized_cost": 0.60273,
+            "mean_quality": 0.92527,
+            "quality_parity_pct": 97.4,
+            "cost_savings_pct": 39.73,
+            "p95_router_latency_ms": 0.8883
+          },
+          {
+            "threshold": 0.94,
+            "normalized_cost": 0.63377,
+            "mean_quality": 0.92707,
+            "quality_parity_pct": 97.59,
+            "cost_savings_pct": 36.62,
+            "p95_router_latency_ms": 0.8883
+          },
+          {
+            "threshold": 0.99,
+            "normalized_cost": 0.75907,
+            "mean_quality": 0.93673,
+            "quality_parity_pct": 98.6,
+            "cost_savings_pct": 24.09,
+            "p95_router_latency_ms": 0.8883
+          }
+        ]
+      }
+    }
+  ]
+}
