@@ -210,14 +210,29 @@ async fn chat_completions_inner(
 
     let prompt_est = req.estimate_prompt_tokens();
 
-    // 0d. Per-tenant RPM/TPM rate limiting (LOOM-SEC-008)
+    // 0d. Per-tenant RPM/TPM rate limiting — atomic Redis Lua cluster limit when distributed sync enabled,
+    // failing open cleanly to local in-memory limiter (LOOM-SEC-008, LOOM-V4-006)
+    let dist_rl = if state.distributed_sync.is_enabled() {
+        state
+            .distributed_sync
+            .check_distributed_rate_limit(
+                &tenant.tenant_id,
+                prompt_est,
+                tenant.rate_limit_rpm.unwrap_or(0),
+                tenant.rate_limit_tpm.unwrap_or(0),
+            )
+            .await
+    } else {
+        None
+    };
     let rl_decision = state.rate_limiter.check_and_consume(
         &tenant.tenant_id,
         tenant.rate_limit_rpm,
         tenant.rate_limit_tpm,
         prompt_est,
     );
-    if !rl_decision.allowed {
+    let dist_denied = dist_rl.is_some_and(|d| !d.allowed);
+    if !rl_decision.allowed || dist_denied {
         state
             .metrics
             .requests_rejected_total
@@ -2249,6 +2264,30 @@ async fn chat_completions_inner(
                 latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
                 failover_hops: failover_hops_count,
             });
+            state
+                .metrics
+                .record_tenant_request(&tenant.tenant_id, &tier);
+            if state.otel.is_enabled() {
+                let end_ns = crate::otel::GenAiSpan::now_unix_nanos();
+                let dur_ns = (total_start.elapsed().as_nanos() as u64).min(end_ns);
+                state.otel.record(crate::otel::GenAiSpan {
+                    traceparent: traceparent.clone(),
+                    name: "loom.chat.completions".to_string(),
+                    start_unix_nanos: end_ns - dur_ns,
+                    end_unix_nanos: end_ns,
+                    provider: endpoint.provider_name.clone(),
+                    model: tier_cfg.model_id.clone(),
+                    tier: tier.clone(),
+                    decision_source: decision.decision_source.clone(),
+                    cache_status: cache_status.to_string(),
+                    tenant_id: tenant.tenant_id.clone(),
+                    status_code: status.as_u16(),
+                    prompt_tokens: usage.prompt_tokens,
+                    completion_tokens: usage.completion_tokens,
+                    actual_cost_usd: ledger.actual_upstream_usd,
+                    net_saved_usd: ledger.net_counterfactual_saved_usd,
+                });
+            }
             if !state.embedded_router && status.is_success() {
                 state.router_client.emit_feedback(FeedbackPayload {
                     prompt: extract_feedback_prompt(&req),

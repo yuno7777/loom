@@ -107,13 +107,22 @@ def create_app(
     app.state.fast_router = fast_router
     app.state.cascade = cascade
 
+    otlp_endpoint = os.getenv("LOOM_OTLP_ENDPOINT", "").strip()
+    otlp_url = (
+        otlp_endpoint
+        if otlp_endpoint.endswith("/v1/traces")
+        else (f"{otlp_endpoint.rstrip('/')}/v1/traces" if otlp_endpoint else "")
+    )
+
     @app.middleware("http")
     async def otel_traceparent_middleware(request: Request, call_next: Any) -> Response:
-        """Propagates W3C traceparent and emits OpenTelemetry GenAI semantic log attributes (LOOM-INFRA-002)."""
+        """Propagates W3C traceparent and emits OpenTelemetry GenAI semantic logs + optional OTLP spans (LOOM-INFRA-002, LOOM-V4-005)."""
         traceparent = _ensure_traceparent(request.headers.get("traceparent"))
+        start_ns = time.time_ns()
         start = time.perf_counter()
         response: Response = await call_next(request)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
+        end_ns = time.time_ns()
         response.headers["traceparent"] = traceparent
         if os.getenv("LOOM_LOG_FORMAT", "text").strip().lower() == "json":
             logger.info(
@@ -129,6 +138,55 @@ def create_app(
                     }
                 )
             )
+        if otlp_url:
+            parts = traceparent.split("-")
+            trace_id = parts[1] if len(parts) >= 3 else secrets.token_hex(16)
+            span_id = parts[2] if len(parts) >= 3 else secrets.token_hex(8)
+            otlp_body = {
+                "resourceSpans": [
+                    {
+                        "resource": {
+                            "attributes": [
+                                {"key": "service.name", "value": {"stringValue": "loom-brain"}}
+                            ]
+                        },
+                        "scopeSpans": [
+                            {
+                                "scope": {"name": "loom.brain.otel"},
+                                "spans": [
+                                    {
+                                        "traceId": trace_id,
+                                        "spanId": span_id,
+                                        "name": f"{request.method} {request.url.path}",
+                                        "kind": 2,
+                                        "startTimeUnixNano": str(start_ns),
+                                        "endTimeUnixNano": str(end_ns),
+                                        "attributes": [
+                                            {"key": "gen_ai.system", "value": {"stringValue": "loom_router"}},
+                                            {"key": "loom.routing_mode", "value": {"stringValue": app.state.cascade.routing_mode}},
+                                            {"key": "http.response.status_code", "value": {"intValue": str(response.status_code)}},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+
+            async def _ship_otlp() -> None:
+                try:
+                    import httpx
+
+                    async with httpx.AsyncClient(timeout=1.5) as client:
+                        await client.post(otlp_url, json=otlp_body)
+                except Exception:
+                    pass
+
+            try:
+                asyncio.create_task(_ship_otlp())
+            except RuntimeError:
+                pass
         return response
 
     @app.post("/v1/decide", response_model=DecideResponse)

@@ -12,6 +12,7 @@ pub mod engine_probe;
 pub mod fast_router;
 pub mod mcp;
 pub mod metrics;
+pub mod otel;
 pub mod providers;
 pub mod proxy;
 pub mod router_client;

@@ -20,6 +20,7 @@ use crate::cost::TenantBudgetLedger;
 use crate::distributed::DistributedStateSync;
 use crate::engine_probe::spawn_engine_probe_loop;
 use crate::metrics::LoomMetrics;
+use crate::otel::OtelSpanExporter;
 use crate::providers::ProviderRegistry;
 use crate::router_client::RouterClient;
 use crate::security::TenantRateLimiter;
@@ -119,6 +120,7 @@ pub struct ProxyState {
     pub rate_limiter: Arc<TenantRateLimiter>,
     pub budget_ledger: Arc<TenantBudgetLedger>,
     pub billing_sink: BillingSink,
+    pub otel: OtelSpanExporter,
     pub distributed_sync: DistributedStateSync,
     pub metrics: Arc<LoomMetrics>,
     pub allow_test_hooks: bool,
@@ -206,6 +208,7 @@ impl ProxyState {
             DistributedStateSync::connect(cfg.redis_url.clone(), cfg.distributed_sync_enabled)
                 .await;
 
+        let otel = OtelSpanExporter::from_env(brain_http.clone());
         let router_client = RouterClient::new_with_internal_token(
             brain_http,
             &cfg.brain_url,
@@ -256,6 +259,7 @@ impl ProxyState {
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
             billing_sink,
+            otel,
             distributed_sync,
             metrics,
             allow_test_hooks: cfg.allow_test_hooks,
@@ -384,6 +388,7 @@ impl ProxyState {
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
             billing_sink: BillingSink::in_memory_only(200),
+            otel: OtelSpanExporter::disabled(),
             distributed_sync: DistributedStateSync::disabled(),
             metrics,
             allow_test_hooks,
