@@ -20,17 +20,22 @@ use crate::auth::{
     default_cors_origins, parse_secret_or_sha256, AuthConfig, KeyRole, TenantContext,
     VirtualKeyRecord,
 };
-use crate::cache::PrefixCache;
+use crate::cache::{
+    CacheControlDirectives, CacheHitSource, CacheLookupResult, CoalescedOutcome, PrefixCache,
+    SingleFlightGroup, SingleFlightSlot,
+};
 use crate::cancel::CancellationRegistry;
 use crate::circuit_breaker::{CircuitBreakerRegistry, RetryBudget};
 use crate::config::{DegradedSecurityMode, ProviderKind, ProxyConfig, RoutingPolicy};
 use crate::cost::{BudgetAction, CostLedgerEntry, TenantBudgetLedger, UsageBreakdown};
 use crate::edge_guard::screen_messages;
+use crate::engine_probe::spawn_engine_probe_loop;
 use crate::metrics::LoomMetrics;
 use crate::providers::{
-    translate_anthropic_response_to_openai, translate_gemini_response_to_openai,
-    translate_request_to_anthropic, translate_request_to_gemini, CanonicalProviderError,
-    ProviderRegistry, RequiredCapabilities,
+    build_openai_payload_with_prompt_cache_key, translate_anthropic_response_to_openai,
+    translate_gemini_response_to_openai, translate_request_to_anthropic_with_cache,
+    translate_request_to_gemini_with_cache, CanonicalProviderError, ProviderRegistry,
+    RequiredCapabilities,
 };
 use crate::router_client::RouterClient;
 use crate::security::{redact_secrets, TenantRateLimiter};
@@ -86,6 +91,7 @@ impl Drop for ActiveTaskGuard {
 pub struct ProxyState {
     pub policy: RoutingPolicy,
     pub cache: PrefixCache,
+    pub singleflight: SingleFlightGroup,
     pub router_client: RouterClient,
     pub providers: Arc<ProviderRegistry>,
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
@@ -127,14 +133,18 @@ impl ProxyState {
             cfg.allow_private_upstreams,
         ));
 
-        let cache = PrefixCache::connect_redis(
-            cfg.redis_url.as_deref(),
-            cfg.policy.cache.enabled,
-            cfg.policy.cache.ttl_seconds,
-            cfg.policy.cache.prefix_window_messages,
-            cfg.policy.cache.canonicalization,
-        )
-        .await;
+        if let Some(min_probe_secs) = cfg
+            .policy
+            .tiers
+            .values()
+            .filter_map(|t| t.engine_probe_interval_secs)
+            .min()
+        {
+            spawn_engine_probe_loop(Arc::clone(&providers), min_probe_secs);
+        }
+
+        let cache =
+            PrefixCache::connect_with_policy(cfg.redis_url.as_deref(), &cfg.policy.cache).await;
 
         let router_client = RouterClient::new(
             brain_http,
@@ -171,6 +181,7 @@ impl ProxyState {
         Arc::new(Self {
             policy: cfg.policy,
             cache,
+            singleflight: SingleFlightGroup::new(),
             router_client,
             providers,
             circuit_breakers,
@@ -275,6 +286,7 @@ impl ProxyState {
         Arc::new(Self {
             policy,
             cache,
+            singleflight: SingleFlightGroup::new(),
             router_client,
             providers,
             circuit_breakers,
@@ -663,9 +675,12 @@ pub async fn embeddings(
             let bytes = up.bytes().await.unwrap_or_default();
             if status.is_success() && !bypass && state.policy.cache.enabled {
                 if let Ok(s) = std::str::from_utf8(&bytes) {
+                    let emb_prefix = format!("loom:v2:{}:emb:prefix", tenant.cache_namespace);
                     let keys = crate::cache::CacheKeys {
                         full_key: cache_key,
-                        prefix_key: format!("loom:v2:{}:emb:prefix", tenant.cache_namespace),
+                        prefix_key: emb_prefix.clone(),
+                        prefix_keys: vec![emb_prefix],
+                        affinity_hash: 0,
                     };
                     let payload = CachedPayload {
                         tier: "embeddings".into(),
@@ -1064,6 +1079,7 @@ async fn chat_completions_inner(
     }
 
     // Tenant-scoped session cancellation (LOOM-SEC-004)
+    let session_id_for_router = session_id.clone();
     let (cancel_guard, cancelled_prior) = state
         .cancel_registry
         .register(&tenant.tenant_id, session_id);
@@ -1074,6 +1090,11 @@ async fn chat_completions_inner(
 
     let bypass_hdr_name = state.policy.cache.bypass_header.to_ascii_lowercase();
     let caller_bypass = is_truthy_header(&headers, &bypass_hdr_name);
+    let cache_ctrl = CacheControlDirectives::parse(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+    );
     let allow_stochastic = state.policy.cache.cache_stochastic
         || is_truthy_header(&headers, "x-loom-cache-stochastic");
     let stochastic_bypass = req.is_explicitly_stochastic() && !allow_stochastic;
@@ -1102,22 +1123,35 @@ async fn chat_completions_inner(
         &req,
     );
 
-    let cache_bypass = caller_bypass || stochastic_bypass || edge_res.suspicious;
+    let cache_read_bypass = caller_bypass
+        || cache_ctrl.no_store
+        || cache_ctrl.no_cache
+        || stochastic_bypass
+        || edge_res.suspicious;
+    let cache_write_bypass =
+        caller_bypass || cache_ctrl.no_store || stochastic_bypass || edge_res.suspicious;
 
-    // 2. Prefix-aware Redis cache lookup
-    let mut cache_status: &'static str = if cache_bypass || !state.policy.cache.enabled {
+    // 2. Bounded L1 TinyLFU + single-RTT pipelined Redis L2 + hierarchical prefix lookup (LOOM-CACHE-003, 005)
+    let mut prefix_hit = false;
+    let mut sticky_endpoint_url: Option<String> = None;
+    let mut sf_leader = None;
+
+    let mut cache_status: &'static str = if cache_read_bypass || !state.policy.cache.enabled {
         "BYPASS"
     } else {
-        match state.cache.get_full(&cache_keys.full_key).await {
-            Ok(Some(cached)) => {
+        match state.cache.lookup_full_or_prefix(&cache_keys).await {
+            Ok(CacheLookupResult::FullHit { payload, source }) => {
                 state.metrics.cache_hits_total.inc();
+                if source == CacheHitSource::L1 {
+                    state.metrics.l1_cache_hits_total.inc();
+                }
                 let usage = UsageBreakdown {
-                    prompt_tokens: cached.prompt_tokens,
-                    completion_tokens: cached.completion_tokens,
+                    prompt_tokens: payload.prompt_tokens,
+                    completion_tokens: payload.completion_tokens,
                     ..UsageBreakdown::default()
                 };
                 let ledger = CostLedgerEntry::compute(
-                    state.policy.tiers.get(&cached.tier),
+                    state.policy.tiers.get(&payload.tier),
                     state.policy.tiers.get(&state.policy.baseline_tier),
                     &usage,
                     true,
@@ -1138,11 +1172,11 @@ async fn chat_completions_inner(
                 state
                     .metrics
                     .requests_total
-                    .with_label_values(&[&cached.tier, "cache", "HIT", "200"])
+                    .with_label_values(&[&payload.tier, "cache", "HIT", "200"])
                     .inc();
 
-                let mut resp = if cached.is_stream {
-                    let chunks = cached.sse_chunks.unwrap_or_default();
+                let mut resp = if payload.is_stream {
+                    let chunks = payload.sse_chunks.clone().unwrap_or_default();
                     let stream = futures::stream::iter(
                         chunks
                             .into_iter()
@@ -1155,7 +1189,10 @@ async fn chat_completions_inner(
                         .body(Body::from_stream(stream))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 } else {
-                    let body = cached.json_body.unwrap_or_else(|| "{}".to_string());
+                    let body = payload
+                        .json_body
+                        .clone()
+                        .unwrap_or_else(|| "{}".to_string());
                     Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")
@@ -1167,7 +1204,7 @@ async fn chat_completions_inner(
                     resp.headers_mut(),
                     LoomHeaders {
                         cache_status: "HIT",
-                        tier: &cached.tier,
+                        tier: &payload.tier,
                         decision_source: "cache",
                         latency_ms: overhead_ms,
                         cost_saved_usd: ledger.net_counterfactual_saved_usd,
@@ -1178,13 +1215,26 @@ async fn chat_completions_inner(
                         budget_action: None,
                     },
                 );
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-loom-cache-layer"),
+                    HeaderValue::from_static(match source {
+                        CacheHitSource::L1 => "L1",
+                        CacheHitSource::L2 => "L2",
+                    }),
+                );
                 return resp;
             }
-            Ok(None) => {
+            Ok(CacheLookupResult::PrefixHit {
+                sticky_endpoint, ..
+            }) => {
                 state.metrics.cache_misses_total.inc();
-                if let Ok(true) = state.cache.check_prefix_hit(&cache_keys.prefix_key).await {
-                    state.metrics.prefix_cache_hits_total.inc();
-                }
+                state.metrics.prefix_cache_hits_total.inc();
+                prefix_hit = true;
+                sticky_endpoint_url = sticky_endpoint;
+                "MISS"
+            }
+            Ok(CacheLookupResult::Miss) => {
+                state.metrics.cache_misses_total.inc();
                 "MISS"
             }
             Err(e) => {
@@ -1194,6 +1244,113 @@ async fn chat_completions_inner(
             }
         }
     };
+
+    // 2b. Single-Flight Request Coalescing on cold-cache miss (LOOM-CACHE-004)
+    if !cache_read_bypass && !cache_write_bypass && state.policy.cache.enabled {
+        match state
+            .singleflight
+            .try_join_or_lead(cache_keys.full_key.clone())
+        {
+            SingleFlightSlot::Leader(guard) => {
+                sf_leader = Some(guard);
+            }
+            SingleFlightSlot::Follower(mut rx) => {
+                let wait_outcome = loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        break Some(outcome);
+                    }
+                    let rem = total_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break None;
+                    }
+                    let step = tokio::select! {
+                        _ = cancel_token.cancelled() => break None,
+                        res = tokio::time::timeout(rem, rx.changed()) => res,
+                    };
+                    match step {
+                        Ok(Ok(())) => continue,
+                        _ => break None,
+                    }
+                };
+
+                if let Some(CoalescedOutcome::Success(payload)) = wait_outcome {
+                    state.metrics.singleflight_coalesced_total.inc();
+                    state.metrics.cache_hits_total.inc();
+                    let usage = UsageBreakdown {
+                        prompt_tokens: payload.prompt_tokens,
+                        completion_tokens: payload.completion_tokens,
+                        ..UsageBreakdown::default()
+                    };
+                    let ledger = CostLedgerEntry::compute(
+                        state.policy.tiers.get(&payload.tier),
+                        state.policy.tiers.get(&state.policy.baseline_tier),
+                        &usage,
+                        true,
+                        "singleflight",
+                        0.0,
+                        0.0,
+                    );
+                    state
+                        .metrics
+                        .cost_saved_usd_total
+                        .inc_by(ledger.net_counterfactual_saved_usd);
+                    state
+                        .metrics
+                        .net_cost_saved_usd_total
+                        .inc_by(ledger.net_counterfactual_saved_usd);
+                    let overhead_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+                    state.metrics.proxy_overhead_ms.observe(overhead_ms);
+                    state
+                        .metrics
+                        .requests_total
+                        .with_label_values(&[&payload.tier, "singleflight", "COALESCED", "200"])
+                        .inc();
+
+                    let mut resp = if payload.is_stream {
+                        let chunks = payload.sse_chunks.clone().unwrap_or_default();
+                        let stream = futures::stream::iter(
+                            chunks
+                                .into_iter()
+                                .map(|c| Ok::<Bytes, std::io::Error>(Bytes::from(c))),
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .header(header::CACHE_CONTROL, "no-cache")
+                            .body(Body::from_stream(stream))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    } else {
+                        let body = payload
+                            .json_body
+                            .clone()
+                            .unwrap_or_else(|| "{}".to_string());
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                    };
+                    attach_loom_headers(
+                        resp.headers_mut(),
+                        LoomHeaders {
+                            cache_status: "COALESCED",
+                            tier: &payload.tier,
+                            decision_source: "singleflight",
+                            latency_ms: overhead_ms,
+                            cost_saved_usd: ledger.net_counterfactual_saved_usd,
+                            actual_cost_usd: 0.0,
+                            decision_cost_usd: 0.0,
+                            cost_status: "final",
+                            request_id: &request_id,
+                            budget_action: None,
+                        },
+                    );
+                    return resp;
+                }
+                // Leader failed/cancelled: cleanly fall through and execute independently
+            }
+        }
+    }
 
     // 3. Control Plane 3-tier decision cascade (or optional zero-hop embedded Rust router, LOOM-ML-005)
     let decide_start = Instant::now();
@@ -1209,6 +1366,7 @@ async fn chat_completions_inner(
             .decide(
                 &req,
                 &request_id,
+                session_id_for_router.as_deref(),
                 force_low_confidence,
                 remaining_for_decide,
                 &cancel_token,
@@ -1412,7 +1570,14 @@ async fn chat_completions_inner(
         );
     }
 
-    let should_write_cache = !cache_bypass && !is_safe_default && state.policy.cache.enabled;
+    let should_write_cache = !cache_write_bypass && !is_safe_default && state.policy.cache.enabled;
+    let inject_prompt_cache =
+        prefix_hit || prompt_est >= state.policy.cache.prompt_cache_min_tokens;
+    let gemini_cached_handle = headers
+        .get("x-loom-gemini-cached-content")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.extra.get("cached_content").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
     state.retry_budget.record_request();
 
     let mut failed_hops: Vec<(String, String)> = Vec::new();
@@ -1470,14 +1635,21 @@ async fn chat_completions_inner(
             continue;
         };
 
-        let Some(endpoint) = state
-            .providers
-            .select_endpoint(&tier, req_caps.preferred_region.as_deref())
-        else {
+        let Some((endpoint, used_affinity)) = state.providers.select_endpoint_with_affinity(
+            &tier,
+            req_caps.preferred_region.as_deref(),
+            Some(cache_keys.affinity_hash),
+            sticky_endpoint_url.as_deref(),
+            tier_cfg.kv_cache_affinity,
+            tier_cfg.kv_load_factor_threshold,
+        ) else {
             permit.disarm();
             failed_hops.push((tier, "no_regional_endpoint".to_string()));
             continue;
         };
+        if used_affinity {
+            state.metrics.kv_affinity_hits_total.inc();
+        }
 
         if endpoint.is_cooled_down() {
             permit.disarm();
@@ -1511,10 +1683,18 @@ async fn chat_completions_inner(
         )
         .min(remaining_budget);
 
-        // Build provider-adapted HTTP request using isolated provider pool (LOOM-PROVIDER-002, LOOM-RUST-014)
+        // Build provider-adapted HTTP request using isolated provider pool + native prompt caching
+        // (LOOM-PROVIDER-002, LOOM-RUST-014, LOOM-CACHE-006)
         let mut req_builder = match provider.kind {
             ProviderKind::Anthropic => {
-                let anth_payload = translate_request_to_anthropic(&req, &tier_cfg.model_id);
+                if inject_prompt_cache {
+                    state.metrics.provider_prompt_cache_injected_total.inc();
+                }
+                let anth_payload = translate_request_to_anthropic_with_cache(
+                    &req,
+                    &tier_cfg.model_id,
+                    inject_prompt_cache,
+                );
                 let mut rb = provider
                     .http
                     .post(&endpoint.url)
@@ -1527,7 +1707,11 @@ async fn chat_completions_inner(
                 rb
             }
             ProviderKind::Gemini => {
-                let gem_payload = translate_request_to_gemini(&req);
+                if gemini_cached_handle.is_some() {
+                    state.metrics.provider_prompt_cache_injected_total.inc();
+                }
+                let gem_payload =
+                    translate_request_to_gemini_with_cache(&req, gemini_cached_handle.as_deref());
                 let mut rb = provider
                     .http
                     .post(&endpoint.url)
@@ -1539,12 +1723,22 @@ async fn chat_completions_inner(
                 rb
             }
             ProviderKind::OpenAICompat => {
-                let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
                 let mut rb = provider
                     .http
                     .post(&endpoint.url)
-                    .header("x-request-id", &request_id)
-                    .json(&upstream_view);
+                    .header("x-request-id", &request_id);
+                if inject_prompt_cache {
+                    state.metrics.provider_prompt_cache_injected_total.inc();
+                    let payload = build_openai_payload_with_prompt_cache_key(
+                        &req,
+                        &tier_cfg.model_id,
+                        &cache_keys.prefix_key,
+                    );
+                    rb = rb.json(&payload);
+                } else {
+                    let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
+                    rb = rb.json(&upstream_view);
+                }
                 if let Some(ref key) = provider.api_key {
                     rb = rb.header("authorization", format!("Bearer {}", key.expose()));
                 }
@@ -1879,6 +2073,19 @@ async fn chat_completions_inner(
             let cache_clone = state.cache.clone();
             let keys_clone = cache_keys.clone();
             let tier_clone = tier.clone();
+            let endpoint_url_clone = endpoint.url.clone();
+            let base_tier_ttl = state
+                .policy
+                .cache
+                .tier_ttls
+                .get(&tier)
+                .copied()
+                .unwrap_or(state.policy.cache.ttl_seconds);
+            let effective_ttl = match cache_ctrl.max_age {
+                Some(ma) => base_tier_ttl.min(ma.max(1)),
+                None => base_tier_ttl,
+            };
+            let sf_leader_stream = sf_leader.take();
             let policy_clone = state.policy.clone();
             let metrics_clone = Arc::clone(&state.metrics);
             let cb_clone = Arc::clone(&state.circuit_breakers);
@@ -1897,6 +2104,7 @@ async fn chat_completions_inner(
                     let _guard = cancel_guard;
                     let _inflight = inflight_guard;
                     let _tier_permit = tier_sem_permit;
+                    let mut sf_leader_task = sf_leader_stream;
                     let mut completed_cleanly = true;
 
                     for bytes in initial_chunks {
@@ -2065,7 +2273,17 @@ async fn chat_completions_inner(
                             prompt_tokens: actual_prompt,
                             completion_tokens: actual_completion,
                         };
-                        if let Err(e) = cache_clone.put_full_and_prefix(&keys_clone, &payload).await
+                        if let Some(leader) = sf_leader_task.take() {
+                            leader.publish_success(Arc::new(payload.clone()));
+                        }
+                        if let Err(e) = cache_clone
+                            .put_full_and_prefix_with_options(
+                                &keys_clone,
+                                &payload,
+                                Some(&endpoint_url_clone),
+                                Some(effective_ttl),
+                            )
+                            .await
                         {
                             tracing::warn!(error = %e, "Redis SSE cache write failed");
                             metrics_clone.cache_errors_total.inc();
@@ -2284,7 +2502,30 @@ async fn chat_completions_inner(
                         prompt_tokens: usage.prompt_tokens,
                         completion_tokens: usage.completion_tokens,
                     };
-                    if let Err(e) = state.cache.put_full_and_prefix(&cache_keys, &payload).await {
+                    if let Some(leader) = sf_leader.take() {
+                        leader.publish_success(Arc::new(payload.clone()));
+                    }
+                    let base_tier_ttl = state
+                        .policy
+                        .cache
+                        .tier_ttls
+                        .get(&tier)
+                        .copied()
+                        .unwrap_or(state.policy.cache.ttl_seconds);
+                    let effective_ttl = match cache_ctrl.max_age {
+                        Some(ma) => base_tier_ttl.min(ma.max(1)),
+                        None => base_tier_ttl,
+                    };
+                    if let Err(e) = state
+                        .cache
+                        .put_full_and_prefix_with_options(
+                            &cache_keys,
+                            &payload,
+                            Some(&endpoint.url),
+                            Some(effective_ttl),
+                        )
+                        .await
+                    {
                         tracing::warn!(error = %e, "Redis cache write failed");
                         state.metrics.cache_errors_total.inc();
                     }

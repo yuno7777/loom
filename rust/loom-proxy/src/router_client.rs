@@ -145,6 +145,7 @@ impl RouterClient {
         &self,
         req: &ChatCompletionRequest,
         request_id: &str,
+        session_id: Option<&str>,
         force_low_confidence: bool,
         remaining_budget: Duration,
         cancel_token: &CancellationToken,
@@ -154,6 +155,7 @@ impl RouterClient {
             messages: compact.as_ref(),
             has_multimodal: req.has_multimodal(),
             request_id,
+            session_id,
             force_low_confidence,
             metadata: extract_routing_metadata(req),
         };

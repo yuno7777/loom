@@ -34,6 +34,7 @@ class DecideRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(default_factory=list)
     has_multimodal: bool = False
     request_id: str | None = None
+    session_id: str | None = None
     force_low_confidence: bool = False
     metadata: RoutingMetadata | None = None
 

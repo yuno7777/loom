@@ -1093,7 +1093,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "1) prefix_window_messages: 4 exceeded 2-message Zipf prefixes, yielding 0 prefix hits (0.0%) in Suite B. 2) put_full_and_prefix does 2 sequential SETEX RTTs and misses do 2 sequential GET+EXISTS RTTs. 3) Redis commands have no explicit timeout. 4) If Redis is down at startup, PrefixCache sets CacheBackend::Disabled permanently and never reconnects.",
       "evidence": [
         "bench/results/zipf_cache_bench.json:13-15 (prometheus_prefix_cache_hits: 0, prefix_cache_hit_rate_on_misses_pct: 0.0)",
@@ -1101,7 +1101,7 @@
         "configs/routing_policy.yaml:12"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified",
       "proposed_solution": "1) Hash hierarchical message boundaries (e.g. messages[..1] system, messages[..2], messages[..min(n-1, window)]) and check longest matching prefix in a single pipelined Redis MGET/EXISTS alongside full_key GET. 2) Pipeline SETEX writes in 1 RTT via redis::pipe(). 3) Configure ConnectionManagerConfig response_timeout (e.g., 50 ms) and connection_timeout (200 ms). 4) Keep lazy/background reconnect loop so Redis startup outages self-heal automatically.",
       "alternatives_considered": [
         "Drop prefix_key from Redis completely until KV-affinity ships (retaining hierarchical prefix hashing enables both accurate prefix reuse telemetry and M4 KV-affinity routing)."
@@ -1139,13 +1139,13 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "When N concurrent identical requests arrive on a cold cache key (e.g., burst traffic after TTL expiry), all N requests miss Redis simultaneously, call loom_brain N times, and pay upstream LLM providers N times.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:248-315 (no in-flight coalescing map)"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Add a per-full_key in-process single-flight table (DashMap<String, Arc<InflightLeader>>) for cacheable requests: the first caller becomes leader, executes routing + upstream, and broadcasts completed JSON or live SSE chunks via tokio::sync::broadcast / watch to waiting followers; if the leader is cancelled or errors, cleanly fail/promote followers without hanging.",
       "alternatives_considered": [
         "Distributed Redis lock (SET NX PX) across replicas (adds latency and lock-expiry complexity; combine local single-flight first, optional Redis lease later)."
@@ -1182,14 +1182,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Every cache hit currently incurs a Redis network RTT + deserialization, and streaming responses buffer collected SSE chunks unboundedly in RAM before caching\u2014risking OOM on large 100k-token completions.",
       "evidence": [
         "rust/loom-proxy/src/cache.rs:73-77, 165-193",
         "rust/loom-proxy/src/proxy.rs:528-571"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Add optional bounded in-process L1 cache using moka::future::Cache (weighted by byte size, default e.g. 64 MB cap + TTL) ahead of Redis L2, and enforce cache.max_entry_bytes (default 256 KB) skipping cache write when JSON or accumulated SSE bytes exceed the cap.",
       "alternatives_considered": [
         "Unbounded DashMap memory cache (causes OOM under production traffic; moka provides lock-free TinyLFU admission and byte-weighted eviction)."
@@ -1226,14 +1226,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Loom's documented prefix caching provides zero actual LLM prefill compute reuse\u2014it only increments a Redis counter. Modern cloud providers (Anthropic, OpenAI, Gemini) offer 75\u201397% cached-input token discounts (with 1.25x write surcharges) that require provider-specific directives and sticky provider routing.",
       "evidence": [
         "rust/loom-proxy/src/cache.rs:196-235",
         "docs/decisions/ADR-003-prefix-aware-blake3-redis-caching.md"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Use hierarchical prefix hashes to detect recurring long prefixes (>=1,024 tokens); inject Anthropic cache_control: {type: ephemeral} breakpoints at system/tool/prefix boundaries, propagate OpenAI prompt_cache_key, integrate Gemini context caching handles, and maintain Redis-backed sticky provider affinity (OpenRouter-style) so follow-up turns route to the warm provider endpoint.",
       "alternatives_considered": [
         "Rely purely on response caching (0% hit rate on unique multi-turn user questions sharing a 10k-token system/RAG prefix)."
@@ -1271,14 +1271,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Self-hosted vLLM (PagedAttention APC) and SGLang (RadixAttention) reuse GPU KV caches across turns only when requests with identical prefixes land on the same GPU replica; Loom has no multi-replica prefix-affinity router.",
       "evidence": [
         "configs/routing_policy.yaml:20-38",
         "rust/loom-proxy/src/proxy.rs:392-417"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Implement bounded-load consistent hashing (or prefix-trie affinity table keyed on blake3 prefix hashes) over healthy endpoints within a self-hosted tier, falling back to least-loaded healthy replica when the preferred replica's active queue exceeds load_factor_threshold (inspired by SGLang router & llm-d Endpoint Picker).",
       "alternatives_considered": [
         "Round-robin across GPU replicas (destroys prefix cache locality and multiplies TTFT by 3\u201310x on long system prompts)."
@@ -3635,14 +3635,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Cached JSON and SSE responses are stored uncompressed in Redis with a single flat 3,600s TTL regardless of payload size or prompt volatility, wasting 60\u201375% of Redis RAM and ignoring standard HTTP Cache-Control directives.",
       "evidence": [
         "rust/loom-proxy/src/cache.rs:216-237",
         "configs/routing_policy.yaml:9-13"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Compress cached payloads above 1 KB using fast Rust `lz4_flex` (envelope flag bit, <0.1 ms overhead), honor client `Cache-Control: no-cache / no-store / max-age=<N>` within policy caps, and allow per-tier / per-tenant TTL policies.",
       "alternatives_considered": [
         "Uncompressed storage (exhausts 512 MB Redis quickly on realistic 2\u20138 KB completions)."
@@ -3807,14 +3807,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Self-hosted inference engines (vLLM, SGLang, Ollama) dynamically load/unload models and expose live GPU queue depth (`vllm:num_requests_waiting`, `kv_cache_usage_perc`), none of which Loom currently inspects when routing.",
       "evidence": [
         "configs/routing_policy.yaml:20-38",
         "planning/COMPETITIVE_ANALYSIS.md (llm-d / vLLM / SGLang integration)"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Add optional background poller for self-hosted endpoints querying `/v1/models` (or Ollama `/api/tags`) and Prometheus `/metrics` (`num_requests_waiting`, `gpu_cache_usage_perc`) every 2\u20135s, feeding real GPU saturation directly into Loom's EWMA/KV-affinity scorer.",
       "alternatives_considered": [
         "Infer saturation purely from client-side TTFT (lags actual GPU KV-cache exhaustion by seconds)."
@@ -3935,14 +3935,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M4",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Stateless per-turn routing can bounce a single multi-turn session erratically (`frontier -> small -> frontier`), degrading conversational coherence, failing user correction turns ('that was wrong, fix it'), and thrashing provider prompt caches.",
       "evidence": [
         "python/loom_brain/cascade.py:46-107",
         "python/loom_brain/heuristics.py:152-217"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Track lightweight session tier history (via `X-Loom-Session-Id` / prefix hash in L1/Redis): detect user dissatisfaction/correction signals to escalate tier automatically, and apply configurable hysteresis (sticky floor for N turns unless prompt clearly resets topic) to protect both quality and KV-cache warmth.",
       "alternatives_considered": [
         "Always lock entire session to Turn 1's tier (overpays when Turn 1 was hard but follow-ups are trivial formatting)."

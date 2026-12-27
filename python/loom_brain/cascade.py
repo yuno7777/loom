@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import random
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -28,6 +29,163 @@ from loom_brain.schemas import DecideRequest, DecideResponse, TierName
 
 logger = logging.getLogger(__name__)
 
+_TIER_ORDER: dict[TierName, int] = {
+    "local_small": 0,
+    "local_medium": 1,
+    "frontier_reasoning": 2,
+}
+_INDEX_TO_TIER: tuple[TierName, ...] = ("local_small", "local_medium", "frontier_reasoning")
+
+_CORRECTION_RE = re.compile(
+    r"(?:keyerror|typeerror|valueerror|attributeerror|indexerror|syntaxerror|traceback|"
+    r"failed with|didn['’]t work|did not work|still broken|still failing|wrong answer|"
+    r"doesn['’]t compile|bug in your|fix it|fix this|try again|incorrect solution|"
+    r"runtime error|assertionerror|segfault|panic:|nullpointerexception)",
+    re.IGNORECASE,
+)
+_TOPIC_RESET_RE = re.compile(
+    r"(?:new topic|unrelated question|changing the subject|switch topics|"
+    r"forget previous|start fresh|completely different question)",
+    re.IGNORECASE,
+)
+
+
+def _escalate_tier(tier: TierName) -> TierName:
+    idx = min(_TIER_ORDER[tier] + 1, 2)
+    return _INDEX_TO_TIER[idx]
+
+
+@dataclass
+class _SessionTrajectoryState:
+    last_tier: TierName
+    floor_tier: TierName
+    sticky_turns_remaining: int
+    updated_at: float
+
+
+class SessionTrajectoryTracker:
+    """Tracks multi-turn conversation tier history, correction-triggered escalation,
+    and anti-ping-pong hysteresis to protect answer quality and KV-cache warmth (LOOM-ML-010)."""
+
+    def __init__(
+        self,
+        max_sessions: int = 4096,
+        ttl_secs: float = 1800.0,
+        hysteresis_turns: int = 3,
+    ) -> None:
+        self.max_sessions = max(32, max_sessions)
+        self.ttl_secs = max(30.0, ttl_secs)
+        self.hysteresis_turns = max(1, hysteresis_turns)
+        self._sessions: OrderedDict[str, _SessionTrajectoryState] = OrderedDict()
+
+    @staticmethod
+    def _latest_user_text(messages: list[dict[str, Any]]) -> str:
+        for msg in reversed(messages):
+            if str(msg.get("role", "")).strip().lower() == "user":
+                content = msg.get("content", "")
+                if isinstance(content, str):
+                    return content
+                if isinstance(content, list):
+                    return " ".join(
+                        str(p.get("text", ""))
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    )
+        return ""
+
+    @staticmethod
+    def session_key_for(req: DecideRequest) -> str | None:
+        if req.session_id and req.session_id.strip():
+            return f"sid:{req.session_id.strip()}"
+        # For stateless multi-turn payloads without X-Loom-Session-Id, anchor on opening prefix
+        if len(req.messages) >= 3:
+            prefix = extract_text_from_messages(req.messages[:2])
+            if prefix:
+                digest = hashlib.blake2b(prefix.encode("utf-8"), digest_size=12).hexdigest()
+                return f"pfx:{digest}"
+        return None
+
+    def has_correction_signal(self, messages: list[dict[str, Any]]) -> bool:
+        latest = self._latest_user_text(messages)
+        return bool(latest and _CORRECTION_RE.search(latest))
+
+    def apply(
+        self,
+        req: DecideRequest,
+        predicted_tier: TierName,
+    ) -> tuple[TierName, str | None]:
+        """Applies trajectory correction escalation and anti-ping-pong hysteresis.
+
+        Returns `(effective_tier, trajectory_reason_or_none)`.
+        """
+        key = self.session_key_for(req)
+        latest = self._latest_user_text(messages=req.messages)
+        is_correction = bool(latest and _CORRECTION_RE.search(latest))
+        is_topic_reset = bool(latest and _TOPIC_RESET_RE.search(latest))
+        now = time.monotonic()
+
+        prior = self._sessions.get(key) if key else None
+        if prior is not None and (now - prior.updated_at) > self.ttl_secs:
+            self._sessions.pop(key, None)  # type: ignore[arg-type]
+            prior = None
+
+        has_prior_assistant = any(
+            str(m.get("role", "")).strip().lower() == "assistant" for m in req.messages
+        )
+
+        effective: TierName = predicted_tier
+        reason: str | None = None
+        new_floor: TierName = predicted_tier
+        new_sticky = 0
+
+        if is_topic_reset:
+            effective = predicted_tier
+            new_floor = predicted_tier
+            new_sticky = 0
+            reason = "trajectory_topic_reset"
+        elif is_correction and (prior is not None or has_prior_assistant):
+            base_tier = prior.last_tier if prior is not None else predicted_tier
+            escalated = _escalate_tier(base_tier)
+            if _TIER_ORDER[escalated] > _TIER_ORDER[predicted_tier]:
+                effective = escalated
+            else:
+                effective = predicted_tier
+            new_floor = effective
+            new_sticky = self.hysteresis_turns
+            reason = "trajectory_correction_escalation"
+        elif prior is not None:
+            if prior.sticky_turns_remaining > 0 and _TIER_ORDER[predicted_tier] < _TIER_ORDER[prior.floor_tier]:
+                effective = prior.floor_tier
+                new_floor = prior.floor_tier
+                new_sticky = prior.sticky_turns_remaining - 1
+                reason = "trajectory_hysteresis_floor"
+            else:
+                effective = predicted_tier
+                if _TIER_ORDER[predicted_tier] >= _TIER_ORDER[prior.floor_tier] and _TIER_ORDER[predicted_tier] > 0:
+                    new_floor = predicted_tier
+                    new_sticky = self.hysteresis_turns
+                else:
+                    new_floor = predicted_tier
+                    new_sticky = 0
+        else:
+            # First observed turn in a session: if already medium/frontier, initialize sticky floor
+            if _TIER_ORDER[predicted_tier] > 0:
+                new_floor = predicted_tier
+                new_sticky = self.hysteresis_turns
+
+        if key is not None:
+            self._sessions[key] = _SessionTrajectoryState(
+                last_tier=effective,
+                floor_tier=new_floor,
+                sticky_turns_remaining=new_sticky,
+                updated_at=now,
+            )
+            self._sessions.move_to_end(key)
+            while len(self._sessions) > self.max_sessions:
+                self._sessions.popitem(last=False)
+
+        return effective, reason
+
 
 @dataclass
 class UnifiedCascadeConfig:
@@ -43,6 +201,7 @@ class UnifiedCascadeConfig:
     routing_cache_max_entries: int = 4096
     shadow_enabled: bool = False
     shadow_sample_rate: float = 0.10
+    hysteresis_turns: int = 3
 
 
 def load_unified_cascade_config(policy_path: str | None = None) -> UnifiedCascadeConfig:
@@ -67,6 +226,8 @@ def load_unified_cascade_config(policy_path: str | None = None) -> UnifiedCascad
                     cfg.injection_threshold = float(cascade["injection_probability_threshold"])
                 if "degraded_security_mode" in cascade:
                     cfg.degraded_security_mode = str(cascade["degraded_security_mode"])
+                if "hysteresis_turns" in cascade:
+                    cfg.hysteresis_turns = max(1, int(cascade["hysteresis_turns"]))
                 cache_cfg = raw.get("cache") or {}
                 if "safety_policy_epoch" in cache_cfg:
                     cfg.safety_policy_epoch = str(cache_cfg["safety_policy_epoch"])
@@ -191,6 +352,9 @@ class DecisionCascade:
             max_entries=self.config.routing_cache_max_entries,
             ttl_secs=self.config.routing_cache_ttl_secs,
         )
+        self.trajectory = SessionTrajectoryTracker(
+            hysteresis_turns=self.config.hysteresis_turns
+        )
         self.shadow_tracker = ShadowRoutingTracker()
 
         self.local_confidence_threshold = (
@@ -251,6 +415,26 @@ class DecisionCascade:
             pass
 
     async def decide(self, req: DecideRequest) -> DecideResponse:
+        resp = await self._decide_stateless(req)
+        if resp.blocked:
+            return resp
+        effective_tier, traj_reason = self.trajectory.apply(req, resp.tier)
+        if effective_tier != resp.tier or traj_reason is not None:
+            return DecideResponse(
+                tier=effective_tier,
+                decision_source=resp.decision_source,
+                confidence=resp.confidence,
+                blocked=resp.blocked,
+                injection_probability=resp.injection_probability,
+                safety_action=resp.safety_action,
+                latency_ms=resp.latency_ms,
+                escalated=resp.escalated or (effective_tier != resp.tier),
+                escalation_reason=traj_reason or resp.escalation_reason,
+                probabilities=resp.probabilities,
+            )
+        return resp
+
+    async def _decide_stateless(self, req: DecideRequest) -> DecideResponse:
         start = time.perf_counter()
         is_multimodal = detect_multimodal_payload(req.messages, req.has_multimodal)
         inj_prob, _ = detect_prompt_injection_messages(req.messages)
@@ -299,7 +483,8 @@ class DecisionCascade:
         cache_key = self.routing_cache.make_key(
             self.config.version, self.config.safety_policy_epoch, req
         )
-        if not force_low:
+        bypass_rc = force_low or bool(req.session_id) or self.trajectory.has_correction_signal(req.messages)
+        if not bypass_rc:
             cached = self.routing_cache.get(cache_key)
             if cached is not None:
                 return DecideResponse(

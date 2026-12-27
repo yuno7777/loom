@@ -178,6 +178,8 @@ pub struct BorrowedBrainDecideRequest<'a> {
     pub messages: &'a [ChatMessage],
     pub has_multimodal: bool,
     pub request_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<&'a str>,
     pub force_low_confidence: bool,
     pub metadata: RoutingMetadata<'a>,
 }

@@ -64,7 +64,35 @@ pub struct EndpointConfig {
 }
 
 fn default_max_entry_bytes() -> usize {
-    2 * 1024 * 1024
+    256 * 1024
+}
+
+fn default_l1_max_memory_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+fn default_l1_ttl_seconds() -> u64 {
+    60
+}
+
+fn default_redis_timeout_ms() -> u64 {
+    50
+}
+
+fn default_redis_connect_timeout_ms() -> u64 {
+    200
+}
+
+fn default_compression_min_bytes() -> usize {
+    1024
+}
+
+fn default_prompt_cache_min_tokens() -> u64 {
+    1024
+}
+
+fn default_kv_load_factor_threshold() -> f64 {
+    1.25
 }
 
 fn default_safety_epoch() -> String {
@@ -212,6 +240,20 @@ pub struct CachePolicy {
     pub max_entry_bytes: usize,
     #[serde(default = "default_safety_epoch")]
     pub safety_policy_epoch: String,
+    #[serde(default = "default_l1_max_memory_bytes")]
+    pub l1_max_memory_bytes: usize,
+    #[serde(default = "default_l1_ttl_seconds")]
+    pub l1_ttl_seconds: u64,
+    #[serde(default = "default_redis_timeout_ms")]
+    pub redis_timeout_ms: u64,
+    #[serde(default = "default_redis_connect_timeout_ms")]
+    pub redis_connect_timeout_ms: u64,
+    #[serde(default = "default_compression_min_bytes")]
+    pub compression_min_bytes: usize,
+    #[serde(default)]
+    pub tier_ttls: HashMap<String, u64>,
+    #[serde(default = "default_prompt_cache_min_tokens")]
+    pub prompt_cache_min_tokens: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -262,6 +304,12 @@ pub struct TierConfig {
     pub supports_json_schema: bool,
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
+    #[serde(default)]
+    pub kv_cache_affinity: bool,
+    #[serde(default = "default_kv_load_factor_threshold")]
+    pub kv_load_factor_threshold: f64,
+    #[serde(default)]
+    pub engine_probe_interval_secs: Option<u64>,
 }
 
 impl TierConfig {
@@ -364,6 +412,9 @@ impl RoutingPolicy {
                 supports_tools: true,
                 supports_json_schema: true,
                 endpoints: vec![],
+                kv_cache_affinity: false,
+                kv_load_factor_threshold: default_kv_load_factor_threshold(),
+                engine_probe_interval_secs: None,
             },
         );
         tiers.insert(
@@ -386,6 +437,9 @@ impl RoutingPolicy {
                 supports_tools: true,
                 supports_json_schema: true,
                 endpoints: vec![],
+                kv_cache_affinity: false,
+                kv_load_factor_threshold: default_kv_load_factor_threshold(),
+                engine_probe_interval_secs: None,
             },
         );
         tiers.insert(
@@ -408,6 +462,9 @@ impl RoutingPolicy {
                 supports_tools: true,
                 supports_json_schema: true,
                 endpoints: vec![],
+                kv_cache_affinity: false,
+                kv_load_factor_threshold: default_kv_load_factor_threshold(),
+                engine_probe_interval_secs: None,
             },
         );
         Self {
@@ -429,6 +486,13 @@ impl RoutingPolicy {
                 cache_stochastic: false,
                 max_entry_bytes: default_max_entry_bytes(),
                 safety_policy_epoch: default_safety_epoch(),
+                l1_max_memory_bytes: default_l1_max_memory_bytes(),
+                l1_ttl_seconds: default_l1_ttl_seconds(),
+                redis_timeout_ms: default_redis_timeout_ms(),
+                redis_connect_timeout_ms: default_redis_connect_timeout_ms(),
+                compression_min_bytes: default_compression_min_bytes(),
+                tier_ttls: HashMap::new(),
+                prompt_cache_min_tokens: default_prompt_cache_min_tokens(),
             },
             circuit_breaker: CircuitBreakerPolicy {
                 failure_threshold: 5,

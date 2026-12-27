@@ -207,6 +207,12 @@ pub struct EndpointRuntime {
     inflight: AtomicUsize,
     cooldown_until_ms: AtomicU64,
     remaining_rpm: AtomicU64,
+    /// GPU KV-cache utilization in basis points (0..=10_000, where 9500 = 95.00%) (LOOM-PROVIDER-008).
+    gpu_kv_cache_usage_bps: AtomicU64,
+    /// Waiting request queue depth scraped from vLLM / SGLang `/metrics` (LOOM-PROVIDER-008).
+    gpu_waiting_requests: AtomicU64,
+    /// Dynamically discovered models from `/v1/models` or Ollama `/api/tags`.
+    discovered_models: std::sync::RwLock<Vec<String>>,
 }
 
 impl EndpointRuntime {
@@ -221,6 +227,9 @@ impl EndpointRuntime {
             inflight: AtomicUsize::new(0),
             cooldown_until_ms: AtomicU64::new(0),
             remaining_rpm: AtomicU64::new(u64::MAX),
+            gpu_kv_cache_usage_bps: AtomicU64::new(0),
+            gpu_waiting_requests: AtomicU64::new(0),
+            discovered_models: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -248,6 +257,40 @@ impl EndpointRuntime {
         }
     }
 
+    pub fn set_gpu_telemetry(&self, kv_usage_ratio: f64, waiting_requests: u64) {
+        let clamped = kv_usage_ratio.clamp(0.0, 1.0);
+        self.gpu_kv_cache_usage_bps
+            .store((clamped * 10_000.0).round() as u64, Ordering::Relaxed);
+        self.gpu_waiting_requests
+            .store(waiting_requests, Ordering::Relaxed);
+    }
+
+    pub fn gpu_kv_cache_usage_ratio(&self) -> f64 {
+        self.gpu_kv_cache_usage_bps.load(Ordering::Relaxed) as f64 / 10_000.0
+    }
+
+    pub fn gpu_waiting_requests(&self) -> u64 {
+        self.gpu_waiting_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn is_gpu_saturated(&self) -> bool {
+        self.gpu_kv_cache_usage_bps.load(Ordering::Relaxed) >= 9_000
+            || self.gpu_waiting_requests.load(Ordering::Relaxed) >= 32
+    }
+
+    pub fn set_discovered_models(&self, models: Vec<String>) {
+        if let Ok(mut guard) = self.discovered_models.write() {
+            *guard = models;
+        }
+    }
+
+    pub fn discovered_models(&self) -> Vec<String> {
+        self.discovered_models
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub fn observe_ttft_ms(&self, ttft_ms: f64) {
         let sample_us = (ttft_ms.max(0.1) * 1000.0) as u64;
         let prev = self.ewma_ttft_us.load(Ordering::Relaxed);
@@ -264,11 +307,16 @@ impl EndpointRuntime {
         self.inflight.fetch_sub(1, Ordering::Relaxed);
     }
 
+    pub fn inflight_count(&self) -> usize {
+        self.inflight.load(Ordering::Relaxed)
+    }
+
     pub fn ewma_ttft_ms(&self) -> f64 {
         self.ewma_ttft_us.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
-    /// Lower score = healthier & faster endpoint.
+    /// Lower score = healthier & faster endpoint. Factors in TTFT EWMA, active inflight,
+    /// rate-limit cooldown, and live GPU KV-cache / queue saturation (LOOM-PROVIDER-006, 008).
     pub fn p2c_score(&self) -> f64 {
         let ttft_ms = self.ewma_ttft_ms();
         let inflight = self.inflight.load(Ordering::Relaxed) as f64;
@@ -278,7 +326,17 @@ impl EndpointRuntime {
         } else {
             0.0
         };
-        cooldown_penalty + rpm_penalty + ((ttft_ms + 1.0) * (1.0 + inflight)) / self.weight
+        let kv_ratio = self.gpu_kv_cache_usage_ratio();
+        let waiting = self.gpu_waiting_requests() as f64;
+        let gpu_penalty = if self.is_gpu_saturated() {
+            500_000.0 + kv_ratio * 10_000.0 + waiting * 100.0
+        } else {
+            kv_ratio * 250.0 + waiting * 40.0
+        };
+        cooldown_penalty
+            + rpm_penalty
+            + gpu_penalty
+            + ((ttft_ms + 1.0) * (1.0 + inflight)) / self.weight
     }
 }
 
@@ -411,6 +469,25 @@ impl ProviderRegistry {
         tier: &str,
         preferred_region: Option<&str>,
     ) -> Option<Arc<EndpointRuntime>> {
+        self.select_endpoint_with_affinity(tier, preferred_region, None, None, false, 1.25)
+            .map(|(ep, _)| ep)
+    }
+
+    /// Selects an endpoint honoring regional constraints, sticky provider prefix affinity
+    /// (`LOOM-CACHE-006`), and bounded-load HRW consistent hashing for KV-cache prefix reuse
+    /// (`LOOM-CACHE-007`), automatically overflowing when a replica exceeds `load_factor_threshold`,
+    /// is GPU-saturated (`>=90%` KV cache), or is rate-limit cooled down.
+    ///
+    /// Returns `(selected_endpoint, used_affinity)`.
+    pub fn select_endpoint_with_affinity(
+        &self,
+        tier: &str,
+        preferred_region: Option<&str>,
+        prefix_hash: Option<u64>,
+        sticky_url: Option<&str>,
+        kv_affinity: bool,
+        load_factor_threshold: f64,
+    ) -> Option<(Arc<EndpointRuntime>, bool)> {
         let pool = self.tier_pools.get(tier)?;
         let eligible: Vec<&Arc<EndpointRuntime>> = match preferred_region {
             Some(reg) => pool
@@ -423,22 +500,80 @@ impl ProviderRegistry {
             return None;
         }
         if eligible.len() == 1 {
-            return Some(Arc::clone(eligible[0]));
+            return Some((Arc::clone(eligible[0]), sticky_url.is_some() || kv_affinity));
         }
+
+        let total_inflight: usize = eligible.iter().map(|ep| ep.inflight_count()).sum();
+        let avg_load = (total_inflight as f64 / eligible.len() as f64).max(1.0);
+        let max_bounded_inflight = (avg_load * load_factor_threshold.max(1.0)).ceil() as usize;
+
+        // 1. Sticky provider affinity from warm prefix cache (LOOM-CACHE-006)
+        if let Some(target_url) = sticky_url {
+            if let Some(ep) = eligible.iter().find(|e| e.url == target_url) {
+                if !ep.is_cooled_down()
+                    && !ep.is_gpu_saturated()
+                    && ep.inflight_count() <= max_bounded_inflight
+                {
+                    return Some((Arc::clone(ep), true));
+                }
+            }
+        }
+
+        // 2. Bounded-load Rendezvous (HRW) consistent hashing over healthy replicas (LOOM-CACHE-007)
+        if kv_affinity {
+            if let Some(ph) = prefix_hash {
+                let mut ranked: Vec<(u64, &Arc<EndpointRuntime>)> = eligible
+                    .iter()
+                    .map(|ep| (hrw_consistent_score(ph, &ep.url), *ep))
+                    .collect();
+                ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+
+                for (rank_idx, (_, ep)) in ranked.iter().enumerate() {
+                    if !ep.is_cooled_down()
+                        && !ep.is_gpu_saturated()
+                        && ep.inflight_count() <= max_bounded_inflight
+                    {
+                        return Some((Arc::clone(ep), rank_idx == 0));
+                    }
+                }
+                // All replicas exceeded bounded load or saturated: pick lowest P2C score
+                let best = eligible
+                    .iter()
+                    .min_by(|a, b| a.p2c_score().total_cmp(&b.p2c_score()))?;
+                return Some((Arc::clone(best), false));
+            }
+        }
+
+        // 3. Default Power-of-Two-Choices (P2C) EWMA + GPU-saturation load balancing
         let idx_a = self.rr_counter.fetch_add(1, Ordering::Relaxed) % eligible.len();
         let idx_b = (idx_a + 1 + (idx_a / eligible.len())) % eligible.len();
         let a = eligible[idx_a];
         let b = eligible[idx_b];
-        if a.p2c_score() <= b.p2c_score() {
-            Some(Arc::clone(a))
-        } else {
-            Some(Arc::clone(b))
-        }
+        let chosen = if a.p2c_score() <= b.p2c_score() { a } else { b };
+        Some((Arc::clone(chosen), false))
     }
 
     pub fn endpoints_for_tier(&self, tier: &str) -> Vec<Arc<EndpointRuntime>> {
         self.tier_pools.get(tier).cloned().unwrap_or_default()
     }
+
+    pub fn all_endpoints(&self) -> Vec<Arc<EndpointRuntime>> {
+        let mut out = Vec::new();
+        for eps in self.tier_pools.values() {
+            out.extend(eps.iter().cloned());
+        }
+        out
+    }
+}
+
+fn hrw_consistent_score(prefix_hash: u64, endpoint_url: &str) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&prefix_hash.to_le_bytes());
+    hasher.update(b"|");
+    hasher.update(endpoint_url.as_bytes());
+    let digest = hasher.finalize();
+    let b = digest.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 fn resolve_provider_secret(pcfg: &ProviderConfig) -> Option<SecretString> {
@@ -502,6 +637,17 @@ pub fn default_chat_url(kind: ProviderKind, base_url: &str, model_id: &str) -> S
 /// Translates an OpenAI `ChatCompletionRequest` into an Anthropic `/v1/messages` JSON payload
 /// (LOOM-PROVIDER-002).
 pub fn translate_request_to_anthropic(req: &ChatCompletionRequest, model_id: &str) -> Value {
+    translate_request_to_anthropic_with_cache(req, model_id, false)
+}
+
+/// Translates an OpenAI `ChatCompletionRequest` into Anthropic `/v1/messages` JSON, optionally
+/// injecting `cache_control: {"type": "ephemeral"}` breakpoints on system prompt, tool definitions,
+/// and prefix message boundaries for recurring long prefixes (LOOM-CACHE-006).
+pub fn translate_request_to_anthropic_with_cache(
+    req: &ChatCompletionRequest,
+    model_id: &str,
+    inject_prompt_cache: bool,
+) -> Value {
     let mut system_parts = Vec::new();
     let mut messages = Vec::new();
 
@@ -583,6 +729,17 @@ pub fn translate_request_to_anthropic(req: &ChatCompletionRequest, model_id: &st
         }));
     }
 
+    if inject_prompt_cache && system_parts.is_empty() {
+        // Place ephemeral cache breakpoint on the first non-empty user content block
+        if let Some(first_msg) = messages.first_mut() {
+            if let Some(blocks) = first_msg.get_mut("content").and_then(|v| v.as_array_mut()) {
+                if let Some(last_block) = blocks.last_mut().and_then(|v| v.as_object_mut()) {
+                    last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
+        }
+    }
+
     let mut payload = json!({
         "model": model_id,
         "max_tokens": req.max_completion_tokens.or(req.max_tokens).unwrap_or(4096),
@@ -590,7 +747,16 @@ pub fn translate_request_to_anthropic(req: &ChatCompletionRequest, model_id: &st
         "stream": req.stream,
     });
     if !system_parts.is_empty() {
-        payload["system"] = Value::String(system_parts.join("\n\n"));
+        let joined = system_parts.join("\n\n");
+        if inject_prompt_cache {
+            payload["system"] = json!([{
+                "type": "text",
+                "text": joined,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        } else {
+            payload["system"] = Value::String(joined);
+        }
     }
     if let Some(t) = req.temperature {
         payload["temperature"] = json!(t);
@@ -599,7 +765,7 @@ pub fn translate_request_to_anthropic(req: &ChatCompletionRequest, model_id: &st
         payload["top_p"] = json!(tp);
     }
     if let Some(Value::Array(tools)) = req.extra.get("tools") {
-        let anth_tools: Vec<Value> = tools
+        let mut anth_tools: Vec<Value> = tools
             .iter()
             .filter_map(|t| {
                 let f = t.get("function")?;
@@ -611,6 +777,11 @@ pub fn translate_request_to_anthropic(req: &ChatCompletionRequest, model_id: &st
             })
             .collect();
         if !anth_tools.is_empty() {
+            if inject_prompt_cache {
+                if let Some(last_tool) = anth_tools.last_mut().and_then(|v| v.as_object_mut()) {
+                    last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
             payload["tools"] = Value::Array(anth_tools);
         }
     }
@@ -711,6 +882,15 @@ pub fn translate_anthropic_response_to_openai(anth: &Value, fallback_model: &str
 
 /// Translates an OpenAI `ChatCompletionRequest` into a native Google Gemini `generateContent` JSON payload.
 pub fn translate_request_to_gemini(req: &ChatCompletionRequest) -> Value {
+    translate_request_to_gemini_with_cache(req, None)
+}
+
+/// Translates an OpenAI `ChatCompletionRequest` into Google Gemini `generateContent` JSON,
+/// optionally attaching a Gemini Context Caching handle (`cachedContent`) (LOOM-CACHE-006).
+pub fn translate_request_to_gemini_with_cache(
+    req: &ChatCompletionRequest,
+    cached_content_handle: Option<&str>,
+) -> Value {
     let mut system_parts = Vec::new();
     let mut contents = Vec::new();
 
@@ -760,13 +940,33 @@ pub fn translate_request_to_gemini(req: &ChatCompletionRequest) -> Value {
     }
 
     let mut payload = json!({ "contents": contents });
-    if !system_parts.is_empty() {
+    if let Some(handle) = cached_content_handle {
+        if !handle.trim().is_empty() {
+            payload["cachedContent"] = Value::String(handle.trim().to_string());
+        }
+    }
+    if !system_parts.is_empty() && cached_content_handle.is_none() {
         payload["systemInstruction"] = json!({"parts": system_parts});
     }
     if !gen_cfg.is_empty() {
         payload["generationConfig"] = Value::Object(gen_cfg);
     }
     payload
+}
+
+/// Serializes an OpenAI-compatible request augmented with `prompt_cache_key` for recurring long prefixes (LOOM-CACHE-006).
+pub fn build_openai_payload_with_prompt_cache_key(
+    req: &ChatCompletionRequest,
+    model_id: &str,
+    prompt_cache_key: &str,
+) -> Value {
+    let mut val =
+        serde_json::to_value(req.as_upstream_view(model_id)).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("prompt_cache_key".to_string())
+            .or_insert_with(|| Value::String(prompt_cache_key.to_string()));
+    }
+    val
 }
 
 /// Translates a native Google Gemini `generateContent` response into OpenAI `chat.completion` JSON.
@@ -1001,5 +1201,80 @@ mod tests {
     fn test_secret_string_never_leaks_in_debug() {
         let s = SecretString::new("sk-super-secret-value".into());
         assert_eq!(format!("{s:?}"), "[REDACTED]");
+    }
+
+    #[test]
+    fn test_anthropic_prompt_cache_breakpoints_injected_on_system_and_tools() {
+        let mut req = sample_req();
+        req.extra.insert(
+            "tools".into(),
+            json!([
+                {"type": "function", "function": {"name": "search", "description": "Search docs", "parameters": {"type": "object"}}}
+            ]),
+        );
+        let payload = translate_request_to_anthropic_with_cache(&req, "claude-3-7-sonnet", true);
+        assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn test_kv_cache_consistent_hash_affinity_and_bounded_load_overflow() {
+        let mut policy = RoutingPolicy::fallback_default("http://127.0.0.1:8081");
+        policy.tiers.get_mut("local_small").unwrap().endpoints = vec![
+            EndpointConfig {
+                url: "http://127.0.0.1:19001/v1/chat/completions".into(),
+                provider: None,
+                region: None,
+                weight: 1.0,
+            },
+            EndpointConfig {
+                url: "http://127.0.0.1:19002/v1/chat/completions".into(),
+                provider: None,
+                region: None,
+                weight: 1.0,
+            },
+            EndpointConfig {
+                url: "http://127.0.0.1:19003/v1/chat/completions".into(),
+                provider: None,
+                region: None,
+                weight: 1.0,
+            },
+        ];
+
+        let reg = ProviderRegistry::from_policy(&policy, true);
+        let prefix_hash = 0xDEADBEEF_CAFEBABEu64;
+        let (owner, used_aff) = reg
+            .select_endpoint_with_affinity("local_small", None, Some(prefix_hash), None, true, 1.25)
+            .unwrap();
+        assert!(used_aff);
+
+        // 100% deterministic (>95%) affinity under normal load
+        let mut hits = 0;
+        for _ in 0..100 {
+            let (ep, aff) = reg
+                .select_endpoint_with_affinity(
+                    "local_small",
+                    None,
+                    Some(prefix_hash),
+                    None,
+                    true,
+                    1.25,
+                )
+                .unwrap();
+            if ep.url == owner.url && aff {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 100);
+
+        // Overload primary replica past load bound -> smoothly overflows to next ring neighbor!
+        for _ in 0..10 {
+            owner.inc_inflight();
+        }
+        let (overflow_ep, overflow_primary_aff) = reg
+            .select_endpoint_with_affinity("local_small", None, Some(prefix_hash), None, true, 1.25)
+            .unwrap();
+        assert_ne!(overflow_ep.url, owner.url);
+        assert!(!overflow_primary_aff);
     }
 }

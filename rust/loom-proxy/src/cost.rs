@@ -236,6 +236,9 @@ mod tests {
             supports_tools: true,
             supports_json_schema: true,
             endpoints: vec![],
+            kv_cache_affinity: false,
+            kv_load_factor_threshold: 1.25,
+            engine_probe_interval_secs: None,
         };
         let frontier = TierConfig {
             upstream_url: "http://127.0.0.1:8081/v1/chat/completions".into(),
@@ -255,6 +258,9 @@ mod tests {
             supports_tools: true,
             supports_json_schema: true,
             endpoints: vec![],
+            kv_cache_affinity: false,
+            kv_load_factor_threshold: 1.25,
+            engine_probe_interval_secs: None,
         };
 
         let usage = UsageBreakdown {

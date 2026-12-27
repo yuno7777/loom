@@ -30,6 +30,10 @@ pub struct LoomMetrics {
     pub cancellation_avoided_usd_total: Counter,
     pub budget_actions_total: CounterVec,
     pub capability_rejections_total: IntCounter,
+    pub l1_cache_hits_total: IntCounter,
+    pub singleflight_coalesced_total: IntCounter,
+    pub kv_affinity_hits_total: IntCounter,
+    pub provider_prompt_cache_injected_total: IntCounter,
 }
 
 impl LoomMetrics {
@@ -219,6 +223,30 @@ impl LoomMetrics {
         )
         .expect("capability_rejections_total");
 
+        let l1_cache_hits_total = IntCounter::new(
+            "loom_l1_cache_hits_total",
+            "Total in-process L1 TinyLFU cache hits (0 Redis RTT)",
+        )
+        .expect("l1_cache_hits_total");
+
+        let singleflight_coalesced_total = IntCounter::new(
+            "loom_singleflight_coalesced_total",
+            "Total concurrent duplicate requests coalesced via single-flight leader execution",
+        )
+        .expect("singleflight_coalesced_total");
+
+        let kv_affinity_hits_total = IntCounter::new(
+            "loom_kv_affinity_hits_total",
+            "Total upstream requests routed via KV-cache consistent-hash or sticky prefix affinity",
+        )
+        .expect("kv_affinity_hits_total");
+
+        let provider_prompt_cache_injected_total = IntCounter::new(
+            "loom_provider_prompt_cache_injected_total",
+            "Total upstream requests augmented with provider-native prompt caching directives",
+        )
+        .expect("provider_prompt_cache_injected_total");
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry
             .register(Box::new(proxy_overhead_ms.clone()))
@@ -290,6 +318,18 @@ impl LoomMetrics {
         registry
             .register(Box::new(capability_rejections_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(l1_cache_hits_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(singleflight_coalesced_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(kv_affinity_hits_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(provider_prompt_cache_injected_total.clone()))
+            .unwrap();
 
         Self {
             registry,
@@ -318,6 +358,10 @@ impl LoomMetrics {
             cancellation_avoided_usd_total,
             budget_actions_total,
             capability_rejections_total,
+            l1_cache_hits_total,
+            singleflight_coalesced_total,
+            kv_affinity_hits_total,
+            provider_prompt_cache_injected_total,
         }
     }
 
