@@ -37,6 +37,8 @@ pub struct LoomMetrics {
     pub egress_redactions_total: IntCounter,
     pub indirect_tool_injections_total: IntCounter,
     pub config_reloads_total: IntCounter,
+    pub hedged_requests_total: IntCounter,
+    pub hedged_wins_total: IntCounter,
 }
 
 impl LoomMetrics {
@@ -268,6 +270,18 @@ impl LoomMetrics {
         )
         .expect("config_reloads_total");
 
+        let hedged_requests_total = IntCounter::new(
+            "loom_hedged_requests_total",
+            "Total speculative hedged secondary upstream requests issued",
+        )
+        .expect("hedged_requests_total");
+
+        let hedged_wins_total = IntCounter::new(
+            "loom_hedged_wins_total",
+            "Total hedged secondary requests that beat the primary replica",
+        )
+        .expect("hedged_wins_total");
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry
             .register(Box::new(proxy_overhead_ms.clone()))
@@ -360,6 +374,12 @@ impl LoomMetrics {
         registry
             .register(Box::new(config_reloads_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(hedged_requests_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(hedged_wins_total.clone()))
+            .unwrap();
 
         Self {
             registry,
@@ -395,6 +415,8 @@ impl LoomMetrics {
             egress_redactions_total,
             indirect_tool_injections_total,
             config_reloads_total,
+            hedged_requests_total,
+            hedged_wins_total,
         }
     }
 

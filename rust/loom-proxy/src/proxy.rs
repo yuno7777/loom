@@ -95,6 +95,39 @@ impl Drop for ActiveTaskGuard {
     }
 }
 
+/// Lock-free ratio-bounded budget controlling speculative hedged requests (`LOOM-REL-007`).
+#[derive(Default)]
+pub struct HedgeBudget {
+    total_eligible: std::sync::atomic::AtomicU64,
+    hedged_issued: std::sync::atomic::AtomicU64,
+}
+
+impl HedgeBudget {
+    pub fn record_eligible(&self) {
+        self.total_eligible.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn try_acquire(&self, max_ratio: f64) -> bool {
+        if max_ratio <= 0.0 {
+            return false;
+        }
+        let total = self.total_eligible.load(Ordering::Relaxed).max(1);
+        loop {
+            let cur = self.hedged_issued.load(Ordering::Acquire);
+            if max_ratio < 1.0 && ((cur + 1) as f64 / total as f64) > max_ratio {
+                return false;
+            }
+            if self
+                .hedged_issued
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+}
+
 pub struct ProxyState {
     pub policy: ArcSwap<RoutingPolicy>,
     pub policy_path: String,
@@ -105,6 +138,7 @@ pub struct ProxyState {
     pub providers: ArcSwap<ProviderRegistry>,
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     pub retry_budget: Arc<RetryBudget>,
+    pub hedge_budget: Arc<HedgeBudget>,
     pub cancel_registry: Arc<CancellationRegistry>,
     pub rate_limiter: Arc<TenantRateLimiter>,
     pub budget_ledger: Arc<TenantBudgetLedger>,
@@ -241,6 +275,7 @@ impl ProxyState {
             providers: ArcSwap::from(providers),
             circuit_breakers,
             retry_budget,
+            hedge_budget: Arc::new(HedgeBudget::default()),
             cancel_registry: Arc::new(CancellationRegistry::new()),
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
@@ -368,6 +403,7 @@ impl ProxyState {
             providers: ArcSwap::from(providers),
             circuit_breakers,
             retry_budget,
+            hedge_budget: Arc::new(HedgeBudget::default()),
             cancel_registry: Arc::new(CancellationRegistry::new()),
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
@@ -2140,7 +2176,7 @@ async fn chat_completions_inner(
             continue;
         };
 
-        let Some((endpoint, used_affinity)) = providers.select_endpoint_with_affinity(
+        let Some((mut endpoint, used_affinity)) = providers.select_endpoint_with_affinity(
             &tier,
             req_caps.preferred_region.as_deref(),
             Some(cache_keys.affinity_hash),
@@ -2341,45 +2377,167 @@ async fn chat_completions_inner(
             req_builder = req_builder.header(hk, hv);
         }
 
+        // Optional speculative budget-bounded hedging on tail-latency-sensitive tiers (LOOM-REL-007)
+        let hedge_candidate = tier_cfg
+            .hedge_after_ms
+            .filter(|&ms| ms > 0)
+            .and_then(|delay_ms| {
+                state.hedge_budget.record_eligible();
+                let backup = providers.endpoints_for_tier(&tier).into_iter().find(|e| {
+                    e.url != endpoint.url && !e.is_cooled_down() && !e.is_gpu_saturated()
+                })?;
+                let cloned_req = req_builder.try_clone()?;
+                Some((Duration::from_millis(delay_ms), backup, cloned_req))
+            });
+
         endpoint.inc_inflight();
         let up_start = Instant::now();
-        let send_res = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                endpoint.dec_inflight();
-                drop(permit);
-                let avoided = tier_cfg.compute_cost_usd(prompt_est, req.max_tokens.unwrap_or(128) as u64);
-                state.metrics.cancellation_avoided_usd_total.inc_by(avoided);
-                let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
-                state
-                    .metrics
-                    .requests_total
-                    .with_label_values(&["cancelled", &decision.decision_source, cache_status, "499"])
-                    .inc();
-                let mut resp = openai_error_response(
-                    status,
-                    "request cancelled while awaiting upstream",
-                    "request_cancelled",
-                    "request_cancelled",
-                    &request_id,
-                );
-                attach_loom_headers(
-                    resp.headers_mut(),
-                    LoomHeaders {
-                        cache_status,
-                        tier: "cancelled",
-                        decision_source: &decision.decision_source,
-                        latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
-                        cost_saved_usd: 0.0,
-                        actual_cost_usd: 0.0,
-                        decision_cost_usd: 0.0,
-                        cost_status: "final",
-                        request_id: &request_id,
-                        budget_action: budget_action_hdr,
-                    },
-                );
-                return resp;
+        let send_res = if let Some((hedge_delay, hedge_ep, hedge_rb)) = hedge_candidate {
+            let primary_fut = req_builder.send();
+            tokio::pin!(primary_fut);
+
+            let stage1 = tokio::select! {
+                _ = cancel_token.cancelled() => None,
+                res = tokio::time::timeout(hedge_delay.min(hop_ttft), &mut primary_fut) => Some(res),
+            };
+
+            match stage1 {
+                None => {
+                    endpoint.dec_inflight();
+                    drop(permit);
+                    let avoided =
+                        tier_cfg.compute_cost_usd(prompt_est, req.max_tokens.unwrap_or(128) as u64);
+                    state.metrics.cancellation_avoided_usd_total.inc_by(avoided);
+                    let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
+                    state
+                        .metrics
+                        .requests_total
+                        .with_label_values(&[
+                            "cancelled",
+                            &decision.decision_source,
+                            cache_status,
+                            "499",
+                        ])
+                        .inc();
+                    let mut resp = openai_error_response(
+                        status,
+                        "request cancelled while awaiting upstream",
+                        "request_cancelled",
+                        "request_cancelled",
+                        &request_id,
+                    );
+                    attach_loom_headers(
+                        resp.headers_mut(),
+                        LoomHeaders {
+                            cache_status,
+                            tier: "cancelled",
+                            decision_source: &decision.decision_source,
+                            latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                            cost_saved_usd: 0.0,
+                            actual_cost_usd: 0.0,
+                            decision_cost_usd: 0.0,
+                            cost_status: "final",
+                            request_id: &request_id,
+                            budget_action: budget_action_hdr,
+                        },
+                    );
+                    return resp;
+                }
+                Some(Ok(primary_done)) => Ok(primary_done),
+                Some(Err(_elapsed)) => {
+                    let rem_ttft = hop_ttft.saturating_sub(up_start.elapsed());
+                    if !rem_ttft.is_zero()
+                        && state.hedge_budget.try_acquire(tier_cfg.max_hedge_ratio)
+                    {
+                        if let (Ok(mut hreq), Ok(parsed_url)) =
+                            (hedge_rb.build(), reqwest::Url::parse(&hedge_ep.url))
+                        {
+                            *hreq.url_mut() = parsed_url;
+                            state.metrics.hedged_requests_total.inc();
+                            hedge_ep.inc_inflight();
+                            let hedge_fut = provider.http.execute(hreq);
+                            let race = tokio::select! {
+                                _ = cancel_token.cancelled() => None,
+                                res = tokio::time::timeout(rem_ttft, async {
+                                    tokio::select! {
+                                        p = &mut primary_fut => (false, p),
+                                        h = hedge_fut => (true, h),
+                                    }
+                                }) => Some(res),
+                            };
+                            hedge_ep.dec_inflight();
+                            match race {
+                                None => {
+                                    endpoint.dec_inflight();
+                                    drop(permit);
+                                    let status = StatusCode::from_u16(499)
+                                        .unwrap_or(StatusCode::REQUEST_TIMEOUT);
+                                    return openai_error_response(
+                                        status,
+                                        "request cancelled during hedged race",
+                                        "request_cancelled",
+                                        "request_cancelled",
+                                        &request_id,
+                                    );
+                                }
+                                Some(Ok((hedge_won, winner_res))) => {
+                                    if hedge_won {
+                                        state.metrics.hedged_wins_total.inc();
+                                        endpoint.dec_inflight();
+                                        endpoint = hedge_ep;
+                                        endpoint.inc_inflight();
+                                    }
+                                    Ok(winner_res)
+                                }
+                                Some(Err(timeout_err)) => Err(timeout_err),
+                            }
+                        } else {
+                            tokio::time::timeout(rem_ttft, &mut primary_fut).await
+                        }
+                    } else {
+                        tokio::time::timeout(rem_ttft, &mut primary_fut).await
+                    }
+                }
             }
-            res = tokio::time::timeout(hop_ttft, req_builder.send()) => res,
+        } else {
+            tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    endpoint.dec_inflight();
+                    drop(permit);
+                    let avoided = tier_cfg.compute_cost_usd(prompt_est, req.max_tokens.unwrap_or(128) as u64);
+                    state.metrics.cancellation_avoided_usd_total.inc_by(avoided);
+                    let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
+                    state
+                        .metrics
+                        .requests_total
+                        .with_label_values(&["cancelled", &decision.decision_source, cache_status, "499"])
+                        .inc();
+                    let mut resp = openai_error_response(
+                        status,
+                        "request cancelled while awaiting upstream",
+                        "request_cancelled",
+                        "request_cancelled",
+                        &request_id,
+                    );
+                    attach_loom_headers(
+                        resp.headers_mut(),
+                        LoomHeaders {
+                            cache_status,
+                            tier: "cancelled",
+                            decision_source: &decision.decision_source,
+                            latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                            cost_saved_usd: 0.0,
+                            actual_cost_usd: 0.0,
+                            decision_cost_usd: 0.0,
+                            cost_status: "final",
+                            request_id: &request_id,
+                            budget_action: budget_action_hdr,
+                        },
+                    );
+                    return resp;
+                }
+                res = tokio::time::timeout(hop_ttft, req_builder.send()) => res,
+            }
         };
         endpoint.dec_inflight();
 

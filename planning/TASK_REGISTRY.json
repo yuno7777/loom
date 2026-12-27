@@ -1315,7 +1315,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Exact blake3 caching misses paraphrased FAQ/support queries, while naive vector similarity caching risks returning dangerously wrong answers for code, math, dates, or numeric-parameter prompts.",
       "evidence": [
         "docs/decisions/ADR-003-prefix-aware-blake3-redis-caching.md:19, 23"
@@ -3201,7 +3201,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Static routing confidence thresholds fail silently when production traffic shifts across domains (e.g., from factual QA to coding/agentic math), causing sudden spikes in severe under-routing.",
       "evidence": [
         "planning/RESEARCH_ROADMAP.md (Hypothesis H2)",
@@ -3244,7 +3244,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Supervised routers (including Laya and RouteLLM) lock to a fixed set of models and require offline retraining whenever a new model releases or an existing provider silently changes model quality.",
       "evidence": [
         "planning/RESEARCH_ROADMAP.md (Hypothesis H5)",
@@ -3287,7 +3287,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Pre-generation routing must guess difficulty from the prompt alone; some prompts appear simple on the surface yet trigger subtle reasoning failures on small models.",
       "evidence": [
         "planning/RESEARCH_ROADMAP.md (Section 2)",
@@ -3330,7 +3330,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Model selection and KV-cache/prompt-cache affinity are currently decoupled; switching model tiers mid-conversation can forfeit a 90% cached-input read discount (and pay a 1.25x cache write penalty) or trigger a cold GPU prefill miss, making a 'cheaper' model actually slower and more expensive.",
       "evidence": [
         "planning/RESEARCH_ROADMAP.md (Hypothesis H4)",
@@ -3374,7 +3374,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Laya 421M is 10x too heavy for low-latency CPU routing (1,680 ms p95) and English-only in its default checkpoint, while calling gemini-decision-1 on 100% of misses adds network RTT and requires an API key.",
       "evidence": [
         "planning/RESEARCH_ROADMAP.md (Hypothesis H3)",
@@ -3763,7 +3763,7 @@
       "priority": "P3",
       "kind": "research_hypothesis",
       "milestone": "M8",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Cloud LLM APIs suffer severe p99 TTFT spikes (5\u201320s tail stalls even when median TTFT is 400 ms); reactive failover only triggers after full TTFT timeout.",
       "evidence": [
         "planning/BENCHMARK_BASELINE.md",

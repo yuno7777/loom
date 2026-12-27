@@ -334,6 +334,16 @@ pub struct TierConfig {
     pub kv_load_factor_threshold: f64,
     #[serde(default)]
     pub engine_probe_interval_secs: Option<u64>,
+    /// Opt-in speculative tail-latency hedging delay in milliseconds (`LOOM-REL-007`).
+    #[serde(default)]
+    pub hedge_after_ms: Option<u64>,
+    /// Maximum fraction of requests permitted to issue a hedged secondary call (default `0.05`).
+    #[serde(default = "default_max_hedge_ratio")]
+    pub max_hedge_ratio: f64,
+}
+
+fn default_max_hedge_ratio() -> f64 {
+    0.05
 }
 
 impl TierConfig {
@@ -491,6 +501,8 @@ impl RoutingPolicy {
                 kv_cache_affinity: false,
                 kv_load_factor_threshold: default_kv_load_factor_threshold(),
                 engine_probe_interval_secs: None,
+                hedge_after_ms: None,
+                max_hedge_ratio: default_max_hedge_ratio(),
             },
         );
         tiers.insert(
@@ -516,6 +528,8 @@ impl RoutingPolicy {
                 kv_cache_affinity: false,
                 kv_load_factor_threshold: default_kv_load_factor_threshold(),
                 engine_probe_interval_secs: None,
+                hedge_after_ms: None,
+                max_hedge_ratio: default_max_hedge_ratio(),
             },
         );
         tiers.insert(
@@ -541,6 +555,8 @@ impl RoutingPolicy {
                 kv_cache_affinity: false,
                 kv_load_factor_threshold: default_kv_load_factor_threshold(),
                 engine_probe_interval_secs: None,
+                hedge_after_ms: None,
+                max_hedge_ratio: default_max_hedge_ratio(),
             },
         );
         Self {

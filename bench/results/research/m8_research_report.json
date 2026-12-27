@@ -1,0 +1,144 @@
+{
+  "generated_at_utc": "2026-12-27T17:40:28.332815+00:00",
+  "results": {
+    "semantic_cache": {
+      "experiment": "LOOM-CACHE-008_guardrailed_semantic_cache",
+      "paraphrase_hit_rate": 1.0,
+      "adversarial_false_hit_rate": 0.0,
+      "guardrail_bypasses": 5,
+      "bypass_reasons": {
+        "contains_numbers_or_dates": 2,
+        "contains_code_syntax": 1,
+        "temporal_or_personal_context": 1,
+        "contains_url_or_email": 1
+      }
+    },
+    "aci_conformal": {
+      "experiment": "LOOM-RES-001_adaptive_conformal_inference",
+      "alpha_target": 0.05,
+      "gamma": 0.04,
+      "total_requests": 300,
+      "static_under_routing_rate": 0.07,
+      "aci_under_routing_rate": 0.05,
+      "static_post_shift_under_routing_rate": 0.1133,
+      "aci_post_shift_under_routing_rate": 0.0733,
+      "aci_escalation_rate": 0.02,
+      "final_alpha_t": 0.05,
+      "alpha_trajectory": [
+        0.052,
+        0.112,
+        0.172,
+        0.192,
+        0.212,
+        0.192,
+        0.092,
+        0.032,
+        0.052,
+        0.032,
+        0.05
+      ]
+    },
+    "contextual_bandit": {
+      "experiment": "LOOM-RES-002_linucb_contextual_bandit",
+      "rounds": 450,
+      "early_mean_regret": 0.046,
+      "late_mean_regret": 0.0098,
+      "regret_reduction_pct": 78.66,
+      "bandit_mean_reward": 0.8269,
+      "always_frontier_mean_reward": 0.6615,
+      "oracle_mean_reward": 0.8367,
+      "arm_selection_counts": {
+        "local_small": 2,
+        "local_medium": 313,
+        "frontier_reasoning": 135
+      }
+    },
+    "speculative_cascade": {
+      "experiment": "LOOM-RES-003_speculative_escalation_cascade",
+      "dataset_size": 150,
+      "upfront_fast_first": {
+        "mean_quality": 0.9199,
+        "cost_savings_vs_frontier_pct": 39.8,
+        "mean_latency_ms": 318.3,
+        "p95_latency_ms": 640.9
+      },
+      "speculative_automix_sweep": [
+        {
+          "verifier_threshold_tau": 0.72,
+          "mean_quality": 0.9248,
+          "cost_savings_vs_frontier_pct": 39.24,
+          "mean_latency_ms": 371.2,
+          "p95_latency_ms": 725.0,
+          "escalation_rate": 0.6667
+        },
+        {
+          "verifier_threshold_tau": 0.8,
+          "mean_quality": 0.9248,
+          "cost_savings_vs_frontier_pct": 39.24,
+          "mean_latency_ms": 371.2,
+          "p95_latency_ms": 725.0,
+          "escalation_rate": 0.6667
+        },
+        {
+          "verifier_threshold_tau": 0.88,
+          "mean_quality": 0.9249,
+          "cost_savings_vs_frontier_pct": 39.22,
+          "mean_latency_ms": 374.0,
+          "p95_latency_ms": 725.0,
+          "escalation_rate": 0.68
+        }
+      ]
+    },
+    "lagrangian_router": {
+      "experiment": "LOOM-RES-004_joint_lagrangian_multi_objective",
+      "cost_budget_usd": 0.0022,
+      "latency_slo_ms": 300.0,
+      "ablations": [
+        {
+          "policy": "Always Frontier (Quality-Only)",
+          "mean_quality": 0.95,
+          "mean_cost_usd": 0.0065,
+          "mean_latency_ms": 540.0,
+          "slo_violation_rate": 1.0,
+          "kv_affinity_hit_rate": 0.0
+        },
+        {
+          "policy": "Always Small (Cost-Only)",
+          "mean_quality": 0.5584,
+          "mean_cost_usd": 5e-05,
+          "mean_latency_ms": 64.1,
+          "slo_violation_rate": 0.0,
+          "kv_affinity_hit_rate": 0.1867
+        },
+        {
+          "policy": "Lagrangian (Quality+Cost+SLO, no KV)",
+          "mean_quality": 0.8033,
+          "mean_cost_usd": 0.000231,
+          "mean_latency_ms": 149.2,
+          "slo_violation_rate": 0.0,
+          "kv_affinity_hit_rate": 0.38
+        },
+        {
+          "policy": "Lagrangian Joint (Quality+Cost+SLO+KV)",
+          "mean_quality": 0.8033,
+          "mean_cost_usd": 0.000231,
+          "mean_latency_ms": 149.2,
+          "slo_violation_rate": 0.0,
+          "kv_affinity_hit_rate": 0.38
+        }
+      ]
+    },
+    "distilled_student": {
+      "experiment": "LOOM-RES-005_knowledge_distillation_int8_student",
+      "student_param_count": 12483,
+      "student_int8_bytes": 12636,
+      "train_samples": 110,
+      "ood_eval_samples": 150,
+      "ood_fp32_accuracy": 0.9667,
+      "ood_int8_accuracy": 0.9667,
+      "fp32_int8_agreement": 1.0,
+      "cpu_p50_latency_ms": 0.3363,
+      "cpu_p95_latency_ms": 0.7037
+    }
+  }
+}

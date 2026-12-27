@@ -239,6 +239,8 @@ mod tests {
             kv_cache_affinity: false,
             kv_load_factor_threshold: 1.25,
             engine_probe_interval_secs: None,
+            hedge_after_ms: None,
+            max_hedge_ratio: 0.05,
         };
         let frontier = TierConfig {
             upstream_url: "http://127.0.0.1:8081/v1/chat/completions".into(),
@@ -261,6 +263,8 @@ mod tests {
             kv_cache_affinity: false,
             kv_load_factor_threshold: 1.25,
             engine_probe_interval_secs: None,
+            hedge_after_ms: None,
+            max_hedge_ratio: 0.05,
         };
 
         let usage = UsageBreakdown {
