@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::auth::{default_cors_origins, AuthConfig};
+use crate::cost::UsageBreakdown;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,8 +22,49 @@ pub enum CanonicalizationMode {
     TrimOuter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    Mock,
+    #[serde(alias = "openai", alias = "openai_compatible")]
+    OpenAICompat,
+    Anthropic,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ProviderConfig {
+    #[serde(default, alias = "type")]
+    pub kind: ProviderKind,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub pool_max_idle_per_host: Option<usize>,
+}
+
+fn default_weight() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EndpointConfig {
+    pub url: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+}
+
 fn default_max_entry_bytes() -> usize {
-    2 * 1024 * 1024 // 2 MiB
+    2 * 1024 * 1024
 }
 
 fn default_safety_epoch() -> String {
@@ -83,6 +125,14 @@ fn default_retry_budget_min_per_sec() -> u32 {
 
 fn default_max_tier_concurrency() -> usize {
     512
+}
+
+fn default_context_window() -> usize {
+    128_000
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -181,22 +231,66 @@ pub struct CircuitBreakerPolicy {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TierConfig {
+    #[serde(default)]
     pub upstream_url: String,
     pub model_id: String,
     pub input_cost_per_1m_usd: f64,
+    #[serde(default)]
+    pub cached_input_read_per_1m_usd: Option<f64>,
+    #[serde(default)]
+    pub cached_input_write_per_1m_usd: Option<f64>,
     pub output_cost_per_1m_usd: f64,
+    #[serde(default)]
+    pub reasoning_output_per_1m_usd: Option<f64>,
     #[serde(default)]
     pub failover_chain: Vec<String>,
     #[serde(default = "default_max_tier_concurrency")]
     pub max_concurrency: usize,
     #[serde(default)]
     pub ttft_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default = "default_context_window")]
+    pub context_window: usize,
+    #[serde(default = "default_true")]
+    pub supports_vision: bool,
+    #[serde(default = "default_true")]
+    pub supports_audio: bool,
+    #[serde(default = "default_true")]
+    pub supports_tools: bool,
+    #[serde(default = "default_true")]
+    pub supports_json_schema: bool,
+    #[serde(default)]
+    pub endpoints: Vec<EndpointConfig>,
 }
 
 impl TierConfig {
     pub fn compute_cost_usd(&self, prompt_tokens: u64, completion_tokens: u64) -> f64 {
         (prompt_tokens as f64 / 1_000_000.0) * self.input_cost_per_1m_usd
             + (completion_tokens as f64 / 1_000_000.0) * self.output_cost_per_1m_usd
+    }
+
+    pub fn compute_detailed_cost_usd(&self, u: &UsageBreakdown) -> f64 {
+        let normal_prompt = u
+            .prompt_tokens
+            .saturating_sub(u.cached_read_tokens)
+            .saturating_sub(u.cached_write_tokens);
+        let cached_read_rate = self
+            .cached_input_read_per_1m_usd
+            .unwrap_or(self.input_cost_per_1m_usd * 0.25);
+        let cached_write_rate = self
+            .cached_input_write_per_1m_usd
+            .unwrap_or(self.input_cost_per_1m_usd);
+        let normal_output = u.completion_tokens.saturating_sub(u.reasoning_tokens);
+        let reasoning_rate = self
+            .reasoning_output_per_1m_usd
+            .unwrap_or(self.output_cost_per_1m_usd);
+
+        (normal_prompt as f64 / 1_000_000.0) * self.input_cost_per_1m_usd
+            + (u.cached_read_tokens as f64 / 1_000_000.0) * cached_read_rate
+            + (u.cached_write_tokens as f64 / 1_000_000.0) * cached_write_rate
+            + (normal_output as f64 / 1_000_000.0) * self.output_cost_per_1m_usd
+            + (u.reasoning_tokens as f64 / 1_000_000.0) * reasoning_rate
     }
 }
 
@@ -210,6 +304,8 @@ pub struct RoutingPolicy {
     pub timeouts: TimeoutPolicy,
     #[serde(default)]
     pub retry: RetryPolicy,
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderConfig>,
     pub tiers: HashMap<String, TierConfig>,
     pub baseline_tier: String,
 }
@@ -254,10 +350,20 @@ impl RoutingPolicy {
                 upstream_url: url.clone(),
                 model_id: "loom-local-small-8b".to_string(),
                 input_cost_per_1m_usd: 0.05,
+                cached_input_read_per_1m_usd: Some(0.0125),
+                cached_input_write_per_1m_usd: Some(0.05),
                 output_cost_per_1m_usd: 0.10,
+                reasoning_output_per_1m_usd: Some(0.10),
                 failover_chain: vec!["local_medium".to_string(), "frontier_reasoning".to_string()],
                 max_concurrency: default_max_tier_concurrency(),
                 ttft_timeout_ms: None,
+                provider: None,
+                context_window: 32_768,
+                supports_vision: false,
+                supports_audio: false,
+                supports_tools: true,
+                supports_json_schema: true,
+                endpoints: vec![],
             },
         );
         tiers.insert(
@@ -266,10 +372,20 @@ impl RoutingPolicy {
                 upstream_url: url.clone(),
                 model_id: "loom-local-medium-32b".to_string(),
                 input_cost_per_1m_usd: 0.25,
+                cached_input_read_per_1m_usd: Some(0.0625),
+                cached_input_write_per_1m_usd: Some(0.25),
                 output_cost_per_1m_usd: 0.60,
+                reasoning_output_per_1m_usd: Some(0.60),
                 failover_chain: vec!["frontier_reasoning".to_string(), "local_small".to_string()],
                 max_concurrency: default_max_tier_concurrency(),
                 ttft_timeout_ms: None,
+                provider: None,
+                context_window: 65_536,
+                supports_vision: true,
+                supports_audio: false,
+                supports_tools: true,
+                supports_json_schema: true,
+                endpoints: vec![],
             },
         );
         tiers.insert(
@@ -278,10 +394,20 @@ impl RoutingPolicy {
                 upstream_url: url,
                 model_id: "loom-frontier-reasoning".to_string(),
                 input_cost_per_1m_usd: 5.00,
+                cached_input_read_per_1m_usd: Some(1.25),
+                cached_input_write_per_1m_usd: Some(6.25),
                 output_cost_per_1m_usd: 15.00,
+                reasoning_output_per_1m_usd: Some(15.00),
                 failover_chain: vec!["local_medium".to_string()],
                 max_concurrency: default_max_tier_concurrency(),
                 ttft_timeout_ms: None,
+                provider: None,
+                context_window: 200_000,
+                supports_vision: true,
+                supports_audio: true,
+                supports_tools: true,
+                supports_json_schema: true,
+                endpoints: vec![],
             },
         );
         Self {
@@ -315,6 +441,7 @@ impl RoutingPolicy {
             },
             timeouts: TimeoutPolicy::default(),
             retry: RetryPolicy::default(),
+            providers: HashMap::new(),
             tiers,
             baseline_tier: "frontier_reasoning".to_string(),
         }
@@ -361,6 +488,7 @@ pub struct ProxyConfig {
     pub redis_url: Option<String>,
     pub policy: RoutingPolicy,
     pub allow_test_hooks: bool,
+    pub allow_private_upstreams: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
@@ -388,6 +516,10 @@ impl ProxyConfig {
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let ssrf_strict = std::env::var("LOOM_SSRF_STRICT")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let auth = AuthConfig::from_env();
         let cors_allowed_origins = std::env::var("LOOM_CORS_ALLOWED_ORIGINS")
             .ok()
@@ -401,7 +533,7 @@ impl ProxyConfig {
         let max_body_bytes = std::env::var("LOOM_MAX_BODY_BYTES")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(4 * 1024 * 1024); // 4 MiB default
+            .unwrap_or(4 * 1024 * 1024);
         let max_concurrent_requests = std::env::var("LOOM_MAX_CONCURRENT_REQUESTS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -425,6 +557,7 @@ impl ProxyConfig {
             redis_url,
             policy,
             allow_test_hooks,
+            allow_private_upstreams: !ssrf_strict,
             auth,
             cors_allowed_origins,
             max_body_bytes,

@@ -1038,9 +1038,13 @@ async fn test_gateway_auth_tenant_cache_and_metrics_isolation() {
             role: KeyRole::Inference,
             key_sha256: sha256_bytes(b"sk-tenant-a"),
             allowed_tiers: None,
+            soft_budget_usd: None,
             max_budget_usd: None,
             rate_limit_rpm: None,
+            rate_limit_tpm: None,
             cache_namespace: "tenant-a".into(),
+            expires_at_epoch_secs: None,
+            revoked: false,
         },
         VirtualKeyRecord {
             key_id: "k-b".into(),
@@ -1048,9 +1052,13 @@ async fn test_gateway_auth_tenant_cache_and_metrics_isolation() {
             role: KeyRole::Inference,
             key_sha256: sha256_bytes(b"sk-tenant-b"),
             allowed_tiers: None,
+            soft_budget_usd: None,
             max_budget_usd: None,
             rate_limit_rpm: None,
+            rate_limit_tpm: None,
             cache_namespace: "tenant-b".into(),
+            expires_at_epoch_secs: None,
+            revoked: false,
         },
         VirtualKeyRecord {
             key_id: "k-metrics".into(),
@@ -1058,9 +1066,13 @@ async fn test_gateway_auth_tenant_cache_and_metrics_isolation() {
             role: KeyRole::Metrics,
             key_sha256: sha256_bytes(b"sk-metrics"),
             allowed_tiers: None,
+            soft_budget_usd: None,
             max_budget_usd: None,
             rate_limit_rpm: None,
+            rate_limit_tpm: None,
             cache_namespace: "ops".into(),
+            expires_at_epoch_secs: None,
+            revoked: false,
         },
     ]);
 
@@ -1386,4 +1398,329 @@ async fn test_readyz_draining_and_multihop_failover_and_ttft_timeout() {
         .await
         .unwrap();
     assert_eq!(r_drain.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn test_m2_anthropic_gemini_adapters_and_models_embeddings() {
+    use loom_proxy::config::{ProviderConfig, ProviderKind};
+
+    let brain = MockServer::start().await;
+    let anth = MockServer::start().await;
+    let gem = MockServer::start().await;
+    let emb = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/decide"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tier": "local_medium",
+            "decision_source": "laya_local",
+            "confidence": 0.94
+        })))
+        .mount(&brain)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(529)
+                .set_body_json(json!({"error": {"type": "overloaded_error"}})),
+        )
+        .up_to_n_times(1)
+        .mount(&anth)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-pro:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{"content": {"parts": [{"text": "From Gemini Fallback"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 8, "thoughtsTokenCount": 2}
+        })))
+        .mount(&gem)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 4, "total_tokens": 4}
+        })))
+        .mount(&emb)
+        .await;
+
+    let mut policy = RoutingPolicy::fallback_default(&emb.uri());
+    policy.providers.insert(
+        "anthropic".into(),
+        ProviderConfig {
+            kind: ProviderKind::Anthropic,
+            base_url: anth.uri(),
+            api_key_env: None,
+            api_key_file: None,
+            headers: Default::default(),
+            pool_max_idle_per_host: Some(16),
+        },
+    );
+    policy.providers.insert(
+        "gemini".into(),
+        ProviderConfig {
+            kind: ProviderKind::Gemini,
+            base_url: gem.uri(),
+            api_key_env: None,
+            api_key_file: None,
+            headers: Default::default(),
+            pool_max_idle_per_host: Some(16),
+        },
+    );
+    {
+        let med = policy.tiers.get_mut("local_medium").unwrap();
+        med.provider = Some("anthropic".into());
+        med.model_id = "claude-3-7-sonnet-latest".into();
+        med.upstream_url = format!("{}/v1/messages", anth.uri());
+        med.failover_chain = vec!["frontier_reasoning".into()];
+    }
+    {
+        let front = policy.tiers.get_mut("frontier_reasoning").unwrap();
+        front.provider = Some("gemini".into());
+        front.model_id = "gemini-2.5-pro".into();
+        front.upstream_url = format!("{}/v1beta/models/gemini-2.5-pro:generateContent", gem.uri());
+    }
+
+    let state = ProxyState::new_for_test(policy, PrefixCache::in_memory(3600, 2), &brain.uri());
+    let app = build_router(state);
+
+    let body =
+        json!({"model": "auto", "messages": [{"role": "user", "content": "Hello adapters"}]});
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers().get("x-loom-tier").unwrap(),
+        "frontier_reasoning"
+    );
+    assert!(r.headers().get("x-loom-actual-cost-usd").is_some());
+    let j: serde_json::Value =
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        j["choices"][0]["message"]["content"],
+        "From Gemini Fallback"
+    );
+
+    let rm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rm.status(), StatusCode::OK);
+    let jm: serde_json::Value =
+        serde_json::from_slice(&rm.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(jm["object"], "list");
+    assert!(jm["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "auto"));
+
+    let emb_req = json!({"model": "text-embedding-3-small", "input": "hello world"});
+    let re1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(emb_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re1.status(), StatusCode::OK);
+    assert_eq!(re1.headers().get("x-loom-cache").unwrap(), "MISS");
+
+    let re2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(emb_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re2.status(), StatusCode::OK);
+    assert_eq!(re2.headers().get("x-loom-cache").unwrap(), "HIT");
+}
+
+#[tokio::test]
+async fn test_m2_capability_filter_budget_downgrade_rate_limit_and_key_revoke() {
+    use loom_proxy::auth::{sha256_bytes, AuthConfig, KeyRole, VirtualKeyRecord};
+
+    let brain = MockServer::start().await;
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/decide"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tier": "frontier_reasoning",
+            "decision_source": "laya_local",
+            "confidence": 0.96
+        })))
+        .mount(&brain)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_json_body("loom-local-medium-32b", "Budget OK")),
+        )
+        .mount(&upstream)
+        .await;
+
+    let auth = AuthConfig::required(vec![
+        VirtualKeyRecord {
+            key_id: "k-budget".into(),
+            tenant_id: "t-budget".into(),
+            role: KeyRole::Inference,
+            key_sha256: sha256_bytes(b"sk-budget"),
+            allowed_tiers: None,
+            soft_budget_usd: Some(0.05),
+            max_budget_usd: Some(0.10),
+            rate_limit_rpm: Some(5),
+            rate_limit_tpm: None,
+            cache_namespace: "t-budget".into(),
+            expires_at_epoch_secs: None,
+            revoked: false,
+        },
+        VirtualKeyRecord {
+            key_id: "k-admin".into(),
+            tenant_id: "ops".into(),
+            role: KeyRole::Admin,
+            key_sha256: sha256_bytes(b"sk-admin"),
+            allowed_tiers: None,
+            soft_budget_usd: None,
+            max_budget_usd: None,
+            rate_limit_rpm: None,
+            rate_limit_tpm: None,
+            cache_namespace: "ops".into(),
+            expires_at_epoch_secs: None,
+            revoked: false,
+        },
+    ]);
+
+    let mut policy = RoutingPolicy::fallback_default(&upstream.uri());
+    for t in policy.tiers.values_mut() {
+        t.supports_audio = false;
+    }
+
+    let state = ProxyState::new_for_test_with_options(
+        policy,
+        PrefixCache::disabled(),
+        &brain.uri(),
+        false,
+        auth,
+    );
+    state.budget_ledger.record_spend_usd("t-budget", 0.06);
+    let app = build_router(state.clone());
+
+    let req = json!({"model": "auto", "messages": [{"role": "user", "content": "Hard problem"}]});
+    let r_soft = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer sk-budget")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_soft.status(), StatusCode::OK);
+    assert_eq!(r_soft.headers().get("x-loom-tier").unwrap(), "local_medium");
+    assert_eq!(
+        r_soft.headers().get("x-loom-budget-action").unwrap(),
+        "downgraded"
+    );
+
+    let audio_req = json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}]}]
+    });
+    let r_422 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer sk-budget")
+                .body(Body::from(audio_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_422.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    state.budget_ledger.record_spend_usd("t-budget", 0.06);
+    let r_hard = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer sk-budget")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_hard.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let r_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/keys/revoke")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer sk-admin")
+                .body(Body::from(json!({"key_id": "k-budget"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status(), StatusCode::OK);
+
+    let r_after = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer sk-budget")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_after.status(), StatusCode::UNAUTHORIZED);
 }

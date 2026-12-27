@@ -917,14 +917,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Upstream URLs loaded from routing_policy.yaml / env expansion undergo no scheme/host/CIDR SSRF validation (risking access to cloud metadata 169.254.169.254 or internal services); there is no per-tenant RPM/TPM rate limiting and no prompt/secret redaction pipeline for logs.",
       "evidence": [
         "rust/loom-proxy/src/config.rs:57-62, 147-172",
         "rust/loom-proxy/src/proxy.rs:414"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Validate configured/reloaded upstream URLs against HTTPS-only + deny-list for link-local/metadata/RFC1918 IPs (with explicit LOOM_ALLOW_PRIVATE_UPSTREAMS=true for local vLLM/Ollama/mock-upstream); implement per-tenant token-bucket RPM & TPM rate limiter (local + optional Redis Lua) returning 429 + Retry-After; enforce structured tracing that never logs Authorization headers, provider keys, or raw prompt/response bodies unless explicitly enabled with PII redaction.",
       "alternatives_considered": [
         "Rely purely on Kubernetes NetworkPolicies (doesn't protect non-K8s bare-metal/Docker deployments)."
@@ -1575,7 +1575,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "configs/routing_policy.yaml points all 3 tiers to a single unauthenticated ${LOOM_UPSTREAM_URL} mock URL; TierConfig has no provider type, auth header/secret reference, capabilities, context window, or multi-endpoint support.",
       "evidence": [
         "configs/routing_policy.yaml:20-38",
@@ -1583,7 +1583,7 @@
         "rust/loom-proxy/src/proxy.rs:412-418"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Design routing_policy.yaml v2 schema (with v1 backward compatibility for zero-key mock mode!) introducing providers: (type, base_url, api_key_env/secret_file, region, max_concurrency, headers) and models/tiers: (provider, upstream_model, pricing, capabilities, context_window, failover_chain). Never serialize secret values into /admin/policy or logs.",
       "alternatives_considered": [
         "Hardcode provider enum switch in proxy.rs (inflexible for self-hosted OpenAI-compatible clusters and custom regions)."
@@ -1620,14 +1620,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom-proxy can only speak to mock-upstream; it cannot authenticate to or translate schemas for Anthropic Messages (/v1/messages), native Gemini APIs, or configure OpenAI/Groq/vLLM/SGLang/Ollama/llama.cpp quirks (e.g. stream_options.include_usage, max_completion_tokens).",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:409-424",
         "configs/routing_policy.yaml:20-38"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Implement a clean Rust ProviderAdapter trait (translate_request, translate_response, translate_sse_chunk, extract_usage, classify_error) with 3 high-value adapters: (1) OpenAICompatAdapter (OpenAI, Groq, Together, DeepSeek, Fireworks, vLLM, SGLang, Ollama, llama.cpp), (2) AnthropicAdapter (/v1/messages including system extraction, tool_use/tool_result blocks, and SSE delta translation), and (3) GeminiAdapter (OpenAI-compat + native generateContent multimodal/caching hooks).",
       "alternatives_considered": [
         "Shell out to Python LiteLLM for provider translation (destroys Rust data-plane throughput and reintroduces LiteLLM's dependency/security risks).",
@@ -1666,13 +1666,13 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "proxy.rs only checks raw HTTP {429,500,502,503,504}, ignoring Anthropic 529 overloaded_error, Gemini RESOURCE_EXHAUSTED, Retry-After cooldowns, and x-ratelimit-remaining-requests/tokens headers\u2014causing repeated wasted calls into rate-limited providers.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:468-479"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Normalize provider errors into canonical classes (RateLimited{retry_after}, Overloaded, ContextLengthExceeded, AuthError, InvalidRequest, ServerError); update per-endpoint cooldown timestamps from Retry-After and track remaining RPM/TPM headroom from provider response headers to proactively deprioritize nearly saturated endpoints.",
       "alternatives_considered": [
         "Wait for 5 consecutive 429s before opening circuit (burns quota and adds tail latency to 5 requests every recovery cycle)."
@@ -1709,14 +1709,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "build_candidate_chain walks failover_chain blindly without checking whether candidate models support vision/audio, tool calling, JSON schema structured outputs, or have enough context window for the prompt\u2014causing silent failures or degraded outputs when failing over (e.g., frontier_reasoning -> local_medium or local_small).",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:178-193, 379-408",
         "configs/routing_policy.yaml:26, 32, 38"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Extract RequiredCapabilities { needs_vision, needs_audio, needs_tools, needs_json_schema, min_context_tokens, min_quality_floor } from each incoming request; filter both router candidates and failover_chain strictly to compliant models, returning clear HTTP 422/503 if no eligible model satisfies hard constraints (e.g., never silently drop vision or tools during failover).",
       "alternatives_considered": [
         "Attempt upstream and react to 400 errors (wastes RTT and fails inconsistently across providers)."
@@ -1753,13 +1753,13 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom-proxy only exposes POST /v1/chat/completions; OpenAI SDKs, IDE agents (Cursor/Continue/Codex), and RAG pipelines routinely require GET /v1/models for discovery, POST /v1/embeddings, and increasingly POST /v1/responses.",
       "evidence": [
         "rust/loom-proxy/src/lib.rs:18-22"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Prioritize by user value: 1) Ship GET /v1/models immediately (returning virtual alias \"auto\" + configured tier/model IDs with capabilities). 2) Ship POST /v1/embeddings with exact blake3 caching + provider failover (high cache hit ROI in RAG!). 3) Implement stateless pass-through + translation for POST /v1/responses targeting OpenAI/compatible reasoning models.",
       "alternatives_considered": [
         "Implement every legacy OpenAI endpoint (/v1/completions, /v1/edits, /v1/assistants) \u2014 rejected as low-value bloat."
@@ -1796,14 +1796,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Each tier in routing_policy.yaml maps to a single static upstream_url; Loom cannot load-balance across multiple GPU replicas, multiple API keys, or regional endpoints (e.g., EU data residency).",
       "evidence": [
         "configs/routing_policy.yaml:20-38",
         "rust/loom-proxy/src/config.rs:29-37"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Allow each tier to define a pool of weighted endpoints tagged with region/residency; score healthy endpoints via Power-of-Two-Choices (P2C) using EWMA TTFT + active inflight count + error rate, constrained by tenant regional affinity (e.g., region=eu-west).",
       "alternatives_considered": [
         "Simple round-robin (sends traffic into degraded slow replicas)."
@@ -1840,14 +1840,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Model token prices are hardcoded in routing_policy.yaml and duplicated in python/loom_eval/runner.py:27-31; provider pricing changes frequently (including cached read/write and reasoning token rates), causing stale cost accounting.",
       "evidence": [
         "configs/routing_policy.yaml:24-37",
         "python/loom_eval/runner.py:27-31"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Maintain a single versioned JSON/YAML pricing & capability catalog bundled in the repo (offline-first, zero-key safe) with fields for input, cached_input_read, cached_input_write, output, reasoning_output, context_window, and capabilities; support optional manual/periodic refresh CLI and local YAML overrides.",
       "alternatives_considered": [
         "Mandatory runtime HTTP fetch from remote pricing JSON at startup (violates Zero-Key Offline Guarantee and creates startup failure mode)."
@@ -2278,7 +2278,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Loom only emits counterfactual cost_saved_usd relative to an assumed frontier baseline; it does not track actual provider spend, cached input read/write pricing, reasoning/thinking tokens, retry/failover waste, cancellation savings, or decision-plane compute/API overhead.",
       "evidence": [
         "rust/loom-proxy/src/config.rs:39-44, 64-85",
@@ -2286,7 +2286,7 @@
         "Unit economics sensitivity analysis in BENCHMARK_BASELINE.md"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Implement a 5-component CostLedger per request: actual_upstream_usd (using input, cached_read, cached_write, output, reasoning_tokens from provider usage), retry_wasted_usd, decision_plane_usd (e.g., $0.10/1M for gemini-decision-1 or configured local compute amortization), net_counterfactual_saved_usd = max(0, baseline - (actual + retry + decision)), and cancellation_avoided_usd. Expose distinct Prometheus counters and headers.",
       "alternatives_considered": [
         "Keep single optimistic cost_saved counter (misleads finance teams on workloads where router/retry/cache-write overhead erodes savings)."
@@ -2323,14 +2323,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Loom cannot attribute spend by tenant, API key, or workload tag, and has no budget caps or automatic tier-downgrade policies when a tenant approaches spend limits.",
       "evidence": [
         "rust/loom-proxy/src/metrics.rs:93-97",
         "rust/loom-proxy/src/proxy.rs:610-635"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Track per-tenant spend in atomic counters (synced periodically or atomically via Redis INCRBYFLOAT / integer micro-dollars); enforce configurable daily/monthly soft_limit (emit alert header/metric + auto-downgrade frontier->local_medium) and hard_limit (return HTTP 402/429 budget_exceeded).",
       "alternatives_considered": [
         "Offline log aggregation only (cannot stop runaway agent loops in real time)."
@@ -3418,13 +3418,13 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "ProxyState uses one shared reqwest::Client (proxy.rs:35-39, 50) for both localhost loom_brain and all external TLS upstreams; slow upstream TLS handshakes or pool pressure can contend with control-plane connections and prevent provider-specific HTTP/2 / TLS tuning.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:35-54"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Create a dedicated lightweight local HTTP client for loom_brain and per-provider reqwest::Client instances with provider-specific pool_max_idle_per_host, HTTP/2 adaptive window/keepalive, TLS session reuse, and connection pool saturation metrics.",
       "alternatives_considered": [
         "Keep one global reqwest::Client (cannot isolate per-provider pool sizing, custom TLS CA roots, or proxy settings)."
@@ -3503,14 +3503,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M2",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Static virtual API keys without rotation, TTL expiry, instant revocation, or audit logging cannot satisfy production enterprise security hygiene.",
       "evidence": [
         "planning/SECURITY_AUDIT.md (Section 1)",
         "rust/loom-proxy/src/lib.rs:17-24"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_unit_and_integration",
       "proposed_solution": "Support dual-active grace-window key rotation, expires_at timestamps, Redis-backed revocation lists with pub/sub cache invalidation, and append-only structured JSON audit events for all auth failures and /admin/* mutations.",
       "alternatives_considered": [
         "Restart proxy to rotate static YAML keys (causes downtime and cannot revoke compromised keys rapidly)."

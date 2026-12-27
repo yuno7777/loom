@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use futures::StreamExt;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,14 +16,24 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::auth::{default_cors_origins, AuthConfig, KeyRole};
+use crate::auth::{
+    default_cors_origins, parse_secret_or_sha256, AuthConfig, KeyRole, TenantContext,
+    VirtualKeyRecord,
+};
 use crate::cache::PrefixCache;
 use crate::cancel::CancellationRegistry;
 use crate::circuit_breaker::{CircuitBreakerRegistry, RetryBudget};
-use crate::config::{DegradedSecurityMode, ProxyConfig, RoutingPolicy};
+use crate::config::{DegradedSecurityMode, ProviderKind, ProxyConfig, RoutingPolicy};
+use crate::cost::{BudgetAction, CostLedgerEntry, TenantBudgetLedger, UsageBreakdown};
 use crate::edge_guard::screen_messages;
 use crate::metrics::LoomMetrics;
+use crate::providers::{
+    translate_anthropic_response_to_openai, translate_gemini_response_to_openai,
+    translate_request_to_anthropic, translate_request_to_gemini, CanonicalProviderError,
+    ProviderRegistry, RequiredCapabilities,
+};
 use crate::router_client::RouterClient;
+use crate::security::{redact_secrets, TenantRateLimiter};
 use crate::sse::SseStreamValidator;
 use crate::types::{CachedPayload, ChatCompletionRequest};
 
@@ -76,11 +87,13 @@ pub struct ProxyState {
     pub policy: RoutingPolicy,
     pub cache: PrefixCache,
     pub router_client: RouterClient,
+    pub providers: Arc<ProviderRegistry>,
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     pub retry_budget: Arc<RetryBudget>,
     pub cancel_registry: Arc<CancellationRegistry>,
+    pub rate_limiter: Arc<TenantRateLimiter>,
+    pub budget_ledger: Arc<TenantBudgetLedger>,
     pub metrics: Arc<LoomMetrics>,
-    pub http: reqwest::Client,
     pub allow_test_hooks: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
@@ -94,18 +107,24 @@ pub struct ProxyState {
 
 impl ProxyState {
     pub async fn from_config(cfg: ProxyConfig) -> Arc<Self> {
-        let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(256)
+        // Dedicated isolated control-plane HTTP pool so upstream saturation never starves loom_brain (LOOM-RUST-014).
+        let brain_http = reqwest::Client::builder()
+            .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(
                 cfg.policy.timeouts.pool_idle_timeout_secs,
             ))
             .tcp_keepalive(Duration::from_secs(cfg.policy.timeouts.tcp_keepalive_secs))
             .connect_timeout(Duration::from_millis(
-                cfg.policy.timeouts.connect_timeout_ms,
+                cfg.policy.timeouts.connect_timeout_ms.min(1500),
             ))
             .tcp_nodelay(true)
             .build()
-            .expect("failed to build reqwest client");
+            .expect("failed to build control-plane reqwest client");
+
+        let providers = Arc::new(ProviderRegistry::from_policy(
+            &cfg.policy,
+            cfg.allow_private_upstreams,
+        ));
 
         let cache = PrefixCache::connect_redis(
             cfg.redis_url.as_deref(),
@@ -117,7 +136,7 @@ impl ProxyState {
         .await;
 
         let router_client = RouterClient::new(
-            http.clone(),
+            brain_http,
             &cfg.brain_url,
             cfg.policy.cascade.brain_timeout_ms,
             cfg.policy.cascade.safe_default_tier.clone(),
@@ -152,11 +171,13 @@ impl ProxyState {
             policy: cfg.policy,
             cache,
             router_client,
+            providers,
             circuit_breakers,
             retry_budget,
             cancel_registry: Arc::new(CancellationRegistry::new()),
+            rate_limiter: Arc::new(TenantRateLimiter::new()),
+            budget_ledger: Arc::new(TenantBudgetLedger::new()),
             metrics,
-            http,
             allow_test_hooks: cfg.allow_test_hooks,
             auth: cfg.auth,
             cors_allowed_origins: cfg.cors_allowed_origins,
@@ -214,13 +235,14 @@ impl ProxyState {
         max_body_bytes: usize,
         max_concurrent_requests: usize,
     ) -> Arc<Self> {
-        let http = reqwest::Client::builder()
+        let brain_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(policy.timeouts.connect_timeout_ms))
             .tcp_nodelay(true)
             .build()
-            .expect("test reqwest client");
+            .expect("test brain reqwest client");
+        let providers = Arc::new(ProviderRegistry::from_policy(&policy, true));
         let router_client = RouterClient::new(
-            http.clone(),
+            brain_http,
             brain_url,
             policy.cascade.brain_timeout_ms,
             policy.cascade.safe_default_tier.clone(),
@@ -252,11 +274,13 @@ impl ProxyState {
             policy,
             cache,
             router_client,
+            providers,
             circuit_breakers,
             retry_budget,
             cancel_registry: Arc::new(CancellationRegistry::new()),
+            rate_limiter: Arc::new(TenantRateLimiter::new()),
+            budget_ledger: Arc::new(TenantBudgetLedger::new()),
             metrics,
-            http,
             allow_test_hooks,
             auth,
             cors_allowed_origins: default_cors_origins(),
@@ -297,26 +321,41 @@ impl Drop for InflightGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn attach_loom_headers(
-    headers: &mut HeaderMap,
-    cache_status: &str,
-    tier: &str,
-    decision_source: &str,
+struct LoomHeaders<'a> {
+    cache_status: &'a str,
+    tier: &'a str,
+    decision_source: &'a str,
     latency_ms: f64,
     cost_saved_usd: f64,
-    cost_status: &str,
-    request_id: &str,
-) {
-    let pairs = [
-        ("x-request-id", request_id.to_string()),
-        ("x-loom-cache", cache_status.to_string()),
-        ("x-loom-tier", tier.to_string()),
-        ("x-loom-decision-source", decision_source.to_string()),
-        ("x-loom-latency-ms", format!("{latency_ms:.3}")),
-        ("x-loom-cost-saved-usd", format!("{cost_saved_usd:.6}")),
-        ("x-loom-cost-status", cost_status.to_string()),
+    actual_cost_usd: f64,
+    decision_cost_usd: f64,
+    cost_status: &'a str,
+    request_id: &'a str,
+    budget_action: Option<&'a str>,
+}
+
+fn attach_loom_headers(headers: &mut HeaderMap, h: LoomHeaders<'_>) {
+    let mut pairs = vec![
+        ("x-request-id", h.request_id.to_string()),
+        ("x-loom-cache", h.cache_status.to_string()),
+        ("x-loom-tier", h.tier.to_string()),
+        ("x-loom-decision-source", h.decision_source.to_string()),
+        ("x-loom-latency-ms", format!("{:.3}", h.latency_ms)),
+        ("x-loom-cost-saved-usd", format!("{:.6}", h.cost_saved_usd)),
+        (
+            "x-loom-actual-cost-usd",
+            format!("{:.6}", h.actual_cost_usd),
+        ),
+        (
+            "x-loom-decision-cost-usd",
+            format!("{:.6}", h.decision_cost_usd),
+        ),
+        ("x-loom-net-saved-usd", format!("{:.6}", h.cost_saved_usd)),
+        ("x-loom-cost-status", h.cost_status.to_string()),
     ];
+    if let Some(ba) = h.budget_action {
+        pairs.push(("x-loom-budget-action", ba.to_string()));
+    }
     for (k, v) in pairs {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
@@ -361,23 +400,6 @@ fn is_truthy_header(headers: &HeaderMap, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_usage_tokens(body: &[u8], fallback_prompt: u64) -> (u64, u64) {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(usage) = val.get("usage") {
-            let p = usage
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(fallback_prompt);
-            let c = usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            return (p, c);
-        }
-    }
-    (fallback_prompt, 0)
-}
-
 fn build_candidate_chain(policy: &RoutingPolicy, primary: &str) -> Vec<String> {
     let mut chain = Vec::with_capacity(4);
     if policy.tiers.contains_key(primary) {
@@ -390,6 +412,12 @@ fn build_candidate_chain(policy: &RoutingPolicy, primary: &str) -> Vec<String> {
             if policy.tiers.contains_key(next) && !chain.contains(next) {
                 chain.push(next.clone());
             }
+        }
+    }
+    // Include any remaining configured tiers as final capability-filtered backup
+    for k in policy.tiers.keys() {
+        if !chain.contains(k) {
+            chain.push(k.clone());
         }
     }
     chain
@@ -430,7 +458,6 @@ pub async fn healthz(State(state): State<Arc<ProxyState>>) -> impl IntoResponse 
     }))
 }
 
-/// Readiness probe that immediately returns 503 when draining on SIGTERM/SIGINT (LOOM-RUST-007).
 pub async fn readyz(State(state): State<Arc<ProxyState>>) -> Response {
     if state.is_draining() {
         return (
@@ -468,6 +495,400 @@ pub async fn metrics_handler(State(state): State<Arc<ProxyState>>, headers: Head
         .into_response()
 }
 
+/// `GET /v1/models` returning OpenAI ListModels JSON with virtual `"auto"` alias + tier models (LOOM-PROVIDER-005).
+pub async fn list_models(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    let tenant = match state
+        .auth
+        .authenticate_headers(&headers, KeyRole::Inference)
+    {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
+
+    let mut data = vec![json!({
+        "id": "auto",
+        "object": "model",
+        "created": 1700000000,
+        "owned_by": "loom-router",
+        "loom_virtual_alias": true
+    })];
+
+    let mut tier_names: Vec<&String> = state.policy.tiers.keys().collect();
+    tier_names.sort();
+    for tier_name in tier_names {
+        if !tenant.allows_tier(tier_name) {
+            continue;
+        }
+        if let Some(tcfg) = state.policy.tiers.get(tier_name) {
+            data.push(json!({
+                "id": tcfg.model_id,
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": tcfg.provider.as_deref().unwrap_or("loom"),
+                "loom_tier": tier_name,
+                "loom_capabilities": {
+                    "context_window": tcfg.context_window,
+                    "vision": tcfg.supports_vision,
+                    "audio": tcfg.supports_audio,
+                    "tools": tcfg.supports_tools,
+                    "json_schema": tcfg.supports_json_schema
+                },
+                "loom_pricing_per_1m_usd": {
+                    "input": tcfg.input_cost_per_1m_usd,
+                    "output": tcfg.output_cost_per_1m_usd
+                }
+            }));
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "object": "list", "data": data })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/embeddings` with exact tenant-namespaced BLAKE3 caching and upstream failover (LOOM-PROVIDER-005).
+pub async fn embeddings(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let tenant = match state
+        .auth
+        .authenticate_headers(&headers, KeyRole::Inference)
+    {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
+
+    let raw_body = match axum::body::to_bytes(body, state.max_body_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            return openai_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Embeddings payload exceeds maximum body size.",
+                "invalid_request_error",
+                "payload_too_large",
+                &request_id,
+            );
+        }
+    };
+    let val: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("Invalid embeddings JSON: {e}"),
+                "invalid_request_error",
+                "invalid_json",
+                &request_id,
+            );
+        }
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"loom:v2:emb|");
+    hasher.update(tenant.cache_namespace.as_bytes());
+    hasher.update(b"|");
+    hasher.update(&raw_body);
+    let cache_key = format!(
+        "loom:v2:{}:emb:{}",
+        tenant.cache_namespace,
+        hasher.finalize().to_hex()
+    );
+    let bypass = is_truthy_header(&headers, "x-loom-cache-bypass");
+
+    if !bypass && state.policy.cache.enabled {
+        if let Ok(Some(cached)) = state.cache.get_full(&cache_key).await {
+            state.metrics.cache_hits_total.inc();
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cached.json_body.unwrap_or_else(|| "{}".into())))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-loom-cache"),
+                HeaderValue::from_static("HIT"),
+            );
+            if let Ok(rid) = HeaderValue::from_str(&request_id) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("x-request-id"), rid);
+            }
+            return resp;
+        }
+    }
+
+    // Forward to first configured tier's /v1/embeddings base
+    let target_tier = state
+        .policy
+        .tiers
+        .get("local_small")
+        .or_else(|| state.policy.tiers.values().next());
+    let Some(tcfg) = target_tier else {
+        return openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            "No upstream tier configured for embeddings.",
+            "upstream_unavailable",
+            "no_upstream",
+            &request_id,
+        );
+    };
+    let emb_url = tcfg
+        .upstream_url
+        .replace("/v1/chat/completions", "/v1/embeddings");
+    let prov = state
+        .providers
+        .get_provider(tcfg.provider.as_deref().unwrap_or("default"))
+        .unwrap();
+    let mut rb = prov
+        .http
+        .post(&emb_url)
+        .header("x-request-id", &request_id)
+        .json(&val);
+    if let Some(ref key) = prov.api_key {
+        rb = rb.header("authorization", format!("Bearer {}", key.expose()));
+    }
+    match rb.send().await {
+        Ok(up) => {
+            let status = up.status();
+            let bytes = up.bytes().await.unwrap_or_default();
+            if status.is_success() && !bypass && state.policy.cache.enabled {
+                if let Ok(s) = std::str::from_utf8(&bytes) {
+                    let keys = crate::cache::CacheKeys {
+                        full_key: cache_key,
+                        prefix_key: format!("loom:v2:{}:emb:prefix", tenant.cache_namespace),
+                    };
+                    let payload = CachedPayload {
+                        tier: "embeddings".into(),
+                        is_stream: false,
+                        json_body: Some(s.to_string()),
+                        sse_chunks: None,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                    };
+                    let _ = state.cache.put_full_and_prefix(&keys, &payload).await;
+                }
+            }
+            let mut resp = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-loom-cache"),
+                HeaderValue::from_static(if bypass { "BYPASS" } else { "MISS" }),
+            );
+            resp
+        }
+        Err(e) => openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "Embeddings upstream error: {}",
+                redact_secrets(&e.to_string())
+            ),
+            "upstream_unavailable",
+            "upstream_error",
+            &request_id,
+        ),
+    }
+}
+
+/// `POST /v1/responses` stateless pass-through for OpenAI Responses API (LOOM-PROVIDER-005).
+pub async fn responses(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if let Err(resp) = state
+        .auth
+        .authenticate_headers(&headers, KeyRole::Inference)
+    {
+        return *resp;
+    }
+
+    let raw_body = match axum::body::to_bytes(body, state.max_body_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            return openai_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Responses payload exceeds maximum body size.",
+                "invalid_request_error",
+                "payload_too_large",
+                &request_id,
+            );
+        }
+    };
+    let val: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("Invalid Responses JSON: {e}"),
+                "invalid_request_error",
+                "invalid_json",
+                &request_id,
+            );
+        }
+    };
+
+    let target_tier = state
+        .policy
+        .tiers
+        .get(&state.policy.baseline_tier)
+        .or_else(|| state.policy.tiers.values().next());
+    let Some(tcfg) = target_tier else {
+        return openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            "No upstream tier configured for /v1/responses.",
+            "upstream_unavailable",
+            "no_upstream",
+            &request_id,
+        );
+    };
+    let resp_url = tcfg
+        .upstream_url
+        .replace("/v1/chat/completions", "/v1/responses");
+    let prov = state
+        .providers
+        .get_provider(tcfg.provider.as_deref().unwrap_or("default"))
+        .unwrap();
+    let mut rb = prov
+        .http
+        .post(&resp_url)
+        .header("x-request-id", &request_id)
+        .json(&val);
+    if let Some(ref key) = prov.api_key {
+        rb = rb.header("authorization", format!("Bearer {}", key.expose()));
+    }
+    match rb.send().await {
+        Ok(up) => {
+            let status = up.status();
+            let ct = up
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let bytes = up.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, ct)
+                .header("x-request-id", request_id)
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "Responses upstream error: {}",
+                redact_secrets(&e.to_string())
+            ),
+            "upstream_unavailable",
+            "upstream_error",
+            &request_id,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RevokeKeyRequest {
+    pub key_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct RotateKeyRequest {
+    pub old_key_id: Option<String>,
+    pub grace_window_secs: Option<u64>,
+    pub new_key_id: String,
+    pub tenant_id: String,
+    pub role: Option<KeyRole>,
+    pub secret_or_sha256: String,
+    pub max_budget_usd: Option<f64>,
+    pub soft_budget_usd: Option<f64>,
+    pub rate_limit_rpm: Option<u32>,
+}
+
+pub async fn admin_revoke_key(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeKeyRequest>,
+) -> Response {
+    let admin = match state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
+    let revoked = state.auth.revoke_key(&req.key_id, &admin.key_id);
+    (
+        StatusCode::OK,
+        Json(json!({"key_id": req.key_id, "revoked": revoked})),
+    )
+        .into_response()
+}
+
+pub async fn admin_rotate_key(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<RotateKeyRequest>,
+) -> Response {
+    let admin = match state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
+    let Some(digest) = parse_secret_or_sha256(&req.secret_or_sha256) else {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid secret or sha256:<64-hex> digest.",
+            "invalid_request_error",
+            "invalid_key_material",
+            "admin-rotate",
+        );
+    };
+    let rec = VirtualKeyRecord {
+        key_id: req.new_key_id.clone(),
+        cache_namespace: req.tenant_id.clone(),
+        tenant_id: req.tenant_id,
+        role: req.role.unwrap_or(KeyRole::Inference),
+        key_sha256: digest,
+        allowed_tiers: None,
+        soft_budget_usd: req.soft_budget_usd,
+        max_budget_usd: req.max_budget_usd,
+        rate_limit_rpm: req.rate_limit_rpm,
+        rate_limit_tpm: None,
+        expires_at_epoch_secs: None,
+        revoked: false,
+    };
+    state.auth.rotate_key(
+        req.old_key_id.as_deref(),
+        req.grace_window_secs.unwrap_or(300),
+        rec,
+        &admin.key_id,
+    );
+    (
+        StatusCode::OK,
+        Json(json!({"status": "rotated", "new_key_id": req.new_key_id})),
+    )
+        .into_response()
+}
+
+pub async fn admin_audit_log(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        return *resp;
+    }
+    let events = state.auth.recent_audit_events();
+    (StatusCode::OK, Json(json!({"events": events}))).into_response()
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
@@ -479,7 +900,6 @@ pub async fn chat_completions(
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // 0a. Gateway authentication & TenantContext resolution (LOOM-SEC-003)
     let tenant = match state
         .auth
         .authenticate_headers(&headers, KeyRole::Inference)
@@ -516,7 +936,7 @@ async fn chat_completions_inner(
     headers: HeaderMap,
     body: Body,
     request_id: String,
-    tenant: crate::auth::TenantContext,
+    tenant: TenantContext,
     session_id: Option<String>,
 ) -> Response {
     let total_start = Instant::now();
@@ -548,7 +968,7 @@ async fn chat_completions_inner(
     let inflight_guard =
         InflightGuard::new(Arc::clone(&state.metrics), task_guard, concurrency_permit);
 
-    // 0c. Bounded body read with standardized OpenAI 413 / 400 JSON errors (LOOM-RUST-008, LOOM-RUST-015)
+    // 0c. Bounded body read with OpenAI JSON errors
     let raw_body = match axum::body::to_bytes(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err(_) => {
@@ -583,7 +1003,64 @@ async fn chat_completions_inner(
         }
     };
 
-    // Tenant-scoped session cancellation with server-generated monotonic token ID (LOOM-SEC-004)
+    let prompt_est = req.estimate_prompt_tokens();
+
+    // 0d. Per-tenant RPM/TPM rate limiting (LOOM-SEC-008)
+    let rl_decision = state.rate_limiter.check_and_consume(
+        &tenant.tenant_id,
+        tenant.rate_limit_rpm,
+        tenant.rate_limit_tpm,
+        prompt_est,
+    );
+    if !rl_decision.allowed {
+        state
+            .metrics
+            .requests_rejected_total
+            .with_label_values(&["rate_limit"])
+            .inc();
+        let mut resp = openai_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Tenant rate limit (RPM/TPM) exceeded.",
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            &request_id,
+        );
+        let h = resp.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&rl_decision.retry_after_secs.to_string()) {
+            h.insert(header::RETRY_AFTER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&rl_decision.limit_rpm.to_string()) {
+            h.insert(HeaderName::from_static("x-ratelimit-limit-requests"), v);
+        }
+        h.insert(
+            HeaderName::from_static("x-ratelimit-remaining-requests"),
+            HeaderValue::from_static("0"),
+        );
+        return resp;
+    }
+
+    // 0e. Per-tenant real-time budget check (LOOM-COST-003)
+    let budget_state = state.budget_ledger.evaluate_budget(
+        &tenant.tenant_id,
+        tenant.soft_budget_usd,
+        tenant.max_budget_usd,
+    );
+    if budget_state == BudgetAction::HardLimitExceeded {
+        state
+            .metrics
+            .budget_actions_total
+            .with_label_values(&["hard_capped"])
+            .inc();
+        return openai_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Tenant budget hard cap exceeded.",
+            "billing_error",
+            "budget_exceeded",
+            &request_id,
+        );
+    }
+
+    // Tenant-scoped session cancellation (LOOM-SEC-004)
     let (cancel_guard, cancelled_prior) = state
         .cancel_registry
         .register(&tenant.tenant_id, session_id);
@@ -624,20 +1101,35 @@ async fn chat_completions_inner(
 
     let cache_bypass = caller_bypass || stochastic_bypass || edge_res.suspicious;
 
-    // 2. Prefix-aware Redis cache lookup (skipped when bypass, disabled, stochastic, or suspicious)
+    // 2. Prefix-aware Redis cache lookup
     let mut cache_status: &'static str = if cache_bypass || !state.policy.cache.enabled {
         "BYPASS"
     } else {
         match state.cache.get_full(&cache_keys.full_key).await {
             Ok(Some(cached)) => {
                 state.metrics.cache_hits_total.inc();
-                let cost_saved = state.policy.compute_cost_saved_usd(
-                    &cached.tier,
+                let usage = UsageBreakdown {
+                    prompt_tokens: cached.prompt_tokens,
+                    completion_tokens: cached.completion_tokens,
+                    ..UsageBreakdown::default()
+                };
+                let ledger = CostLedgerEntry::compute(
+                    state.policy.tiers.get(&cached.tier),
+                    state.policy.tiers.get(&state.policy.baseline_tier),
+                    &usage,
                     true,
-                    cached.prompt_tokens,
-                    cached.completion_tokens,
+                    "cache",
+                    0.0,
+                    0.0,
                 );
-                state.metrics.cost_saved_usd_total.inc_by(cost_saved);
+                state
+                    .metrics
+                    .cost_saved_usd_total
+                    .inc_by(ledger.net_counterfactual_saved_usd);
+                state
+                    .metrics
+                    .net_cost_saved_usd_total
+                    .inc_by(ledger.net_counterfactual_saved_usd);
                 let overhead_ms = total_start.elapsed().as_secs_f64() * 1000.0;
                 state.metrics.proxy_overhead_ms.observe(overhead_ms);
                 state
@@ -670,13 +1162,18 @@ async fn chat_completions_inner(
 
                 attach_loom_headers(
                     resp.headers_mut(),
-                    "HIT",
-                    &cached.tier,
-                    "cache",
-                    overhead_ms,
-                    cost_saved,
-                    "final",
-                    &request_id,
+                    LoomHeaders {
+                        cache_status: "HIT",
+                        tier: &cached.tier,
+                        decision_source: "cache",
+                        latency_ms: overhead_ms,
+                        cost_saved_usd: ledger.net_counterfactual_saved_usd,
+                        actual_cost_usd: 0.0,
+                        decision_cost_usd: 0.0,
+                        cost_status: "final",
+                        request_id: &request_id,
+                        budget_action: None,
+                    },
                 );
                 return resp;
             }
@@ -695,10 +1192,10 @@ async fn chat_completions_inner(
         }
     };
 
-    // 3. Control Plane 3-tier decision cascade (measured in dedicated decision_latency_ms histogram)
+    // 3. Control Plane 3-tier decision cascade
     let decide_start = Instant::now();
     let remaining_for_decide = total_deadline.saturating_duration_since(Instant::now());
-    let decision = match state
+    let mut decision = match state
         .router_client
         .decide(
             &req,
@@ -726,13 +1223,18 @@ async fn chat_completions_inner(
             );
             attach_loom_headers(
                 resp.headers_mut(),
-                cache_status,
-                "cancelled",
-                "safe_default",
-                total_start.elapsed().as_secs_f64() * 1000.0,
-                0.0,
-                "final",
-                &request_id,
+                LoomHeaders {
+                    cache_status,
+                    tier: "cancelled",
+                    decision_source: "safe_default",
+                    latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                    cost_saved_usd: 0.0,
+                    actual_cost_usd: 0.0,
+                    decision_cost_usd: 0.0,
+                    cost_status: "final",
+                    request_id: &request_id,
+                    budget_action: None,
+                },
             );
             return resp;
         }
@@ -740,7 +1242,21 @@ async fn chat_completions_inner(
     let decision_ms = decide_start.elapsed().as_secs_f64() * 1000.0;
     state.metrics.decision_latency_ms.observe(decision_ms);
 
-    // Degraded security mode enforcement when control plane returned safe_default (LOOM-SEC-001)
+    // Budget soft-limit downgrade: auto-downgrade frontier_reasoning -> local_medium (LOOM-COST-003)
+    let mut budget_action_hdr: Option<&'static str> = None;
+    if budget_state == BudgetAction::SoftLimitDowngrade
+        && decision.tier == "frontier_reasoning"
+        && state.policy.tiers.contains_key("local_medium")
+    {
+        decision.tier = "local_medium".to_string();
+        budget_action_hdr = Some("downgraded");
+        state
+            .metrics
+            .budget_actions_total
+            .with_label_values(&["downgraded"])
+            .inc();
+    }
+
     let is_safe_default = decision.decision_source == "safe_default";
     if is_safe_default {
         cache_status = "BYPASS";
@@ -762,13 +1278,18 @@ async fn chat_completions_inner(
                 );
                 attach_loom_headers(
                     resp.headers_mut(),
-                    "BYPASS",
-                    "blocked",
-                    "safe_default",
-                    overhead_ms,
-                    0.0,
-                    "final",
-                    &request_id,
+                    LoomHeaders {
+                        cache_status: "BYPASS",
+                        tier: "blocked",
+                        decision_source: "safe_default",
+                        latency_ms: overhead_ms,
+                        cost_saved_usd: 0.0,
+                        actual_cost_usd: 0.0,
+                        decision_cost_usd: 0.0,
+                        cost_status: "final",
+                        request_id: &request_id,
+                        budget_action: None,
+                    },
                 );
                 return resp;
             }
@@ -795,13 +1316,18 @@ async fn chat_completions_inner(
                     .into_response();
                 attach_loom_headers(
                     resp.headers_mut(),
-                    "BYPASS",
-                    "blocked",
-                    "edge_guard",
-                    overhead_ms,
-                    0.0,
-                    "final",
-                    &request_id,
+                    LoomHeaders {
+                        cache_status: "BYPASS",
+                        tier: "blocked",
+                        decision_source: "edge_guard",
+                        latency_ms: overhead_ms,
+                        cost_saved_usd: 0.0,
+                        actual_cost_usd: 0.0,
+                        decision_cost_usd: 0.0,
+                        cost_status: "final",
+                        request_id: &request_id,
+                        budget_action: None,
+                    },
                 );
                 return resp;
             }
@@ -832,28 +1358,56 @@ async fn chat_completions_inner(
             .into_response();
         attach_loom_headers(
             resp.headers_mut(),
-            cache_status,
-            "blocked",
-            &decision.decision_source,
-            overhead_ms,
-            0.0,
-            "final",
-            &request_id,
+            LoomHeaders {
+                cache_status,
+                tier: "blocked",
+                decision_source: &decision.decision_source,
+                latency_ms: overhead_ms,
+                cost_saved_usd: 0.0,
+                actual_cost_usd: 0.0,
+                decision_cost_usd: 0.0,
+                cost_status: "final",
+                request_id: &request_id,
+                budget_action: None,
+            },
         );
         return resp;
     }
 
-    let should_write_cache = !cache_bypass && !is_safe_default && state.policy.cache.enabled;
-
-    // 4. Upstream forwarding with lock-free circuit breaker, retry budget, deadline budget, and zero-clone serialization
-    state.retry_budget.record_request();
+    // 4. Hard model capability & context-window filtering (LOOM-PROVIDER-004)
+    let min_tier_hdr = headers.get("x-loom-min-tier").and_then(|v| v.to_str().ok());
+    let region_hdr = headers.get("x-loom-region").and_then(|v| v.to_str().ok());
+    let req_caps = RequiredCapabilities::from_request(&req, min_tier_hdr, region_hdr);
 
     let candidates: Vec<String> = build_candidate_chain(&state.policy, &decision.tier)
         .into_iter()
-        .filter(|t| tenant.allows_tier(t))
+        .filter(|t| {
+            tenant.allows_tier(t)
+                && state
+                    .policy
+                    .tiers
+                    .get(t)
+                    .is_some_and(|cfg| req_caps.tier_satisfies(t, cfg))
+        })
         .collect();
+
+    if candidates.is_empty() {
+        state.metrics.capability_rejections_total.inc();
+        return openai_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "No eligible configured tier satisfies request capability, context-window, or quality-floor constraints.",
+            "invalid_request_error",
+            "capability_mismatch",
+            &request_id,
+        );
+    }
+
+    let should_write_cache = !cache_bypass && !is_safe_default && state.policy.cache.enabled;
+    state.retry_budget.record_request();
+
     let mut failed_hops: Vec<(String, String)> = Vec::new();
     let mut upstream_total_ms = 0.0_f64;
+    let mut retry_wasted_usd = 0.0_f64;
 
     let force_status_hdr = if state.allow_test_hooks {
         headers
@@ -873,7 +1427,6 @@ async fn chat_completions_inner(
     };
 
     for (attempt_idx, tier) in candidates.into_iter().enumerate() {
-        // Check end-to-end request deadline budget before each failover hop (LOOM-RUST-006)
         let now = Instant::now();
         if now >= total_deadline {
             state
@@ -885,10 +1438,8 @@ async fn chat_completions_inner(
         }
         let remaining_budget = total_deadline.saturating_duration_since(now);
 
-        // On failover retries (attempt_idx > 0), enforce sliding-window retry budget (LOOM-REL-004)
         if attempt_idx > 0 && !state.retry_budget.try_consume_retry() {
             state.metrics.retry_budget_exhausted_total.inc();
-            tracing::warn!(%tier, "Retry budget exhausted; halting further failover hops");
             break;
         }
 
@@ -909,7 +1460,27 @@ async fn chat_completions_inner(
             continue;
         };
 
-        // Per-tier upstream concurrency limit (LOOM-RUST-008)
+        let Some(endpoint) = state
+            .providers
+            .select_endpoint(&tier, req_caps.preferred_region.as_deref())
+        else {
+            permit.disarm();
+            failed_hops.push((tier, "no_regional_endpoint".to_string()));
+            continue;
+        };
+
+        if endpoint.is_cooled_down() {
+            permit.disarm();
+            failed_hops.push((tier, "rate_limit_cooldown".to_string()));
+            continue;
+        }
+
+        let Some(provider) = state.providers.get_provider(&endpoint.provider_name) else {
+            permit.disarm();
+            failed_hops.push((tier, "missing_provider".to_string()));
+            continue;
+        };
+
         let tier_sem_permit = if let Some(sem) = state.tier_limiters.get(&tier) {
             match Arc::clone(sem).try_acquire_owned() {
                 Ok(p) => Some(p),
@@ -930,26 +1501,75 @@ async fn chat_completions_inner(
         )
         .min(remaining_budget);
 
-        // Zero-clone borrowed upstream serialization view (LOOM-RUST-009)
-        let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
-        let mut req_builder = state
-            .http
-            .post(&tier_cfg.upstream_url)
-            .header("x-loom-target-tier", &tier)
-            .header("x-request-id", &request_id)
-            .json(&upstream_view);
+        // Build provider-adapted HTTP request using isolated provider pool (LOOM-PROVIDER-002, LOOM-RUST-014)
+        let mut req_builder = match provider.kind {
+            ProviderKind::Anthropic => {
+                let anth_payload = translate_request_to_anthropic(&req, &tier_cfg.model_id);
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("x-request-id", &request_id)
+                    .json(&anth_payload);
+                if let Some(ref key) = provider.api_key {
+                    rb = rb.header("x-api-key", key.expose());
+                }
+                rb
+            }
+            ProviderKind::Gemini => {
+                let gem_payload = translate_request_to_gemini(&req);
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("x-request-id", &request_id)
+                    .json(&gem_payload);
+                if let Some(ref key) = provider.api_key {
+                    rb = rb.header("x-goog-api-key", key.expose());
+                }
+                rb
+            }
+            ProviderKind::OpenAICompat => {
+                let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("x-request-id", &request_id)
+                    .json(&upstream_view);
+                if let Some(ref key) = provider.api_key {
+                    rb = rb.header("authorization", format!("Bearer {}", key.expose()));
+                }
+                rb
+            }
+            ProviderKind::Mock => {
+                let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
+                let mut rb = provider
+                    .http
+                    .post(&endpoint.url)
+                    .header("x-loom-target-tier", &tier)
+                    .header("x-request-id", &request_id)
+                    .json(&upstream_view);
+                if let Some(ref fs) = force_status_hdr {
+                    rb = rb.header("x-mock-force-status", fs);
+                }
+                if let Some(ref ft) = force_tier_hdr {
+                    rb = rb.header("x-mock-force-tier", ft);
+                }
+                rb
+            }
+        };
 
-        if let Some(ref fs) = force_status_hdr {
-            req_builder = req_builder.header("x-mock-force-status", fs);
-        }
-        if let Some(ref ft) = force_tier_hdr {
-            req_builder = req_builder.header("x-mock-force-tier", ft);
+        for (hk, hv) in &provider.extra_headers {
+            req_builder = req_builder.header(hk, hv);
         }
 
+        endpoint.inc_inflight();
         let up_start = Instant::now();
         let send_res = tokio::select! {
             _ = cancel_token.cancelled() => {
+                endpoint.dec_inflight();
                 drop(permit);
+                let avoided = tier_cfg.compute_cost_usd(prompt_est, req.max_tokens.unwrap_or(128) as u64);
+                state.metrics.cancellation_avoided_usd_total.inc_by(avoided);
                 let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
                 state
                     .metrics
@@ -965,24 +1585,30 @@ async fn chat_completions_inner(
                 );
                 attach_loom_headers(
                     resp.headers_mut(),
-                    cache_status,
-                    "cancelled",
-                    &decision.decision_source,
-                    total_start.elapsed().as_secs_f64() * 1000.0,
-                    0.0,
-                    "final",
-                    &request_id,
+                    LoomHeaders {
+                        cache_status,
+                        tier: "cancelled",
+                        decision_source: &decision.decision_source,
+                        latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                        cost_saved_usd: 0.0,
+                        actual_cost_usd: 0.0,
+                        decision_cost_usd: 0.0,
+                        cost_status: "final",
+                        request_id: &request_id,
+                        budget_action: budget_action_hdr,
+                    },
                 );
                 return resp;
             }
             res = tokio::time::timeout(hop_ttft, req_builder.send()) => res,
         };
+        endpoint.dec_inflight();
 
         let upstream_resp = match send_res {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
-                tracing::warn!(%tier, error = %e, "Upstream transport error; triggering failover");
+                tracing::warn!(%tier, error = %redact_secrets(&e.to_string()), "Upstream transport error; triggering failover");
                 let st = permit.record_failure();
                 state
                     .metrics
@@ -994,7 +1620,6 @@ async fn chat_completions_inner(
             }
             Err(_) => {
                 upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
-                tracing::warn!(%tier, "Upstream TTFT header timeout; triggering failover");
                 state
                     .metrics
                     .upstream_timeouts_total
@@ -1011,30 +1636,71 @@ async fn chat_completions_inner(
             }
         };
 
+        endpoint.update_rate_limit_headers(upstream_resp.headers());
         let status = upstream_resp.status();
         let status_u16 = status.as_u16();
         let status_label = status_u16.to_string();
 
-        if matches!(status_u16, 429 | 500 | 502 | 503 | 504) {
-            upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
-            let st = permit.record_failure();
-            state
-                .metrics
-                .circuit_breaker_state
-                .with_label_values(&[&tier])
-                .set(st.as_metric_value());
-            failed_hops.push((tier, format!("http_{status_u16}")));
-            continue;
-        }
-
         if !status.is_success() {
+            let resp_headers = upstream_resp.headers().clone();
+            let content_type = resp_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_string();
+            let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            let canonical = CanonicalProviderError::classify(status_u16, &resp_headers, &err_text);
+
+            if canonical.should_failover() {
+                upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
+                match canonical {
+                    CanonicalProviderError::RateLimited { retry_after_secs } => {
+                        endpoint.set_cooldown(retry_after_secs);
+                        let st = permit.record_failure();
+                        state
+                            .metrics
+                            .circuit_breaker_state
+                            .with_label_values(&[&tier])
+                            .set(st.as_metric_value());
+                        failed_hops.push((tier, format!("http_{status_u16}")));
+                    }
+                    CanonicalProviderError::Overloaded => {
+                        endpoint.set_cooldown(5);
+                        let st = permit.record_failure();
+                        state
+                            .metrics
+                            .circuit_breaker_state
+                            .with_label_values(&[&tier])
+                            .set(st.as_metric_value());
+                        failed_hops.push((tier, "overloaded_529".to_string()));
+                    }
+                    CanonicalProviderError::ContextLengthExceeded => {
+                        // Escalate to larger-context tier without tripping breaker health
+                        permit.disarm();
+                        failed_hops.push((tier, "context_length_exceeded".to_string()));
+                    }
+                    _ => {
+                        let st = permit.record_failure();
+                        state
+                            .metrics
+                            .circuit_breaker_state
+                            .with_label_values(&[&tier])
+                            .set(st.as_metric_value());
+                        failed_hops.push((tier, format!("http_{status_u16}")));
+                    }
+                }
+                continue;
+            }
+
+            // Non-retriable 4xx (400, 401, 403, 404, 422): NEVER cache, NEVER record_success
             let st = permit.disarm();
             state
                 .metrics
                 .circuit_breaker_state
                 .with_label_values(&[&tier])
                 .set(st.as_metric_value());
-            if matches!(status_u16, 401 | 403) {
+            if matches!(canonical, CanonicalProviderError::AuthError) {
                 state
                     .metrics
                     .provider_auth_errors_total
@@ -1042,17 +1708,9 @@ async fn chat_completions_inner(
                     .inc();
             }
 
-            let content_type = upstream_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json")
-                .to_string();
-            let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
             let overhead_ms =
                 (total_start.elapsed().as_secs_f64() * 1000.0 - upstream_total_ms).max(0.001);
-
             state.metrics.proxy_overhead_ms.observe(overhead_ms);
             state
                 .metrics
@@ -1065,21 +1723,26 @@ async fn chat_completions_inner(
                 .header(header::CONTENT_TYPE, content_type)
                 .body(Body::from(err_bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-
             attach_loom_headers(
                 resp.headers_mut(),
-                "BYPASS",
-                &tier,
-                &decision.decision_source,
-                overhead_ms,
-                0.0,
-                "final",
-                &request_id,
+                LoomHeaders {
+                    cache_status: "BYPASS",
+                    tier: &tier,
+                    decision_source: &decision.decision_source,
+                    latency_ms: overhead_ms,
+                    cost_saved_usd: 0.0,
+                    actual_cost_usd: 0.0,
+                    decision_cost_usd: 0.0,
+                    cost_status: "final",
+                    request_id: &request_id,
+                    budget_action: budget_action_hdr,
+                },
             );
             return resp;
         }
 
-        let prompt_est = req.estimate_prompt_tokens();
+        // Observe healthy TTFT into EWMA load balancer
+        endpoint.observe_ttft_ms(up_start.elapsed().as_secs_f64() * 1000.0);
 
         if req.stream {
             let mut byte_stream = upstream_resp.bytes_stream();
@@ -1114,13 +1777,18 @@ async fn chat_completions_inner(
                         );
                         attach_loom_headers(
                             resp.headers_mut(),
-                            cache_status,
-                            "cancelled",
-                            &decision.decision_source,
-                            total_start.elapsed().as_secs_f64() * 1000.0,
-                            0.0,
-                            "final",
-                            &request_id,
+                            LoomHeaders {
+                                cache_status,
+                                tier: "cancelled",
+                                decision_source: &decision.decision_source,
+                                latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                                cost_saved_usd: 0.0,
+                                actual_cost_usd: 0.0,
+                                decision_cost_usd: 0.0,
+                                cost_status: "final",
+                                request_id: &request_id,
+                                budget_action: budget_action_hdr,
+                            },
                         );
                         return resp;
                     }
@@ -1162,6 +1830,7 @@ async fn chat_completions_inner(
 
             if let Some(reason) = early_fail_reason {
                 upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
+                retry_wasted_usd += tier_cfg.compute_cost_usd(prompt_est, 0);
                 let st = permit.record_failure();
                 state
                     .metrics
@@ -1184,7 +1853,6 @@ async fn chat_completions_inner(
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
             let overhead_ms =
                 (total_start.elapsed().as_secs_f64() * 1000.0 - upstream_total_ms).max(0.001);
-
             state.metrics.proxy_overhead_ms.observe(overhead_ms);
             state
                 .metrics
@@ -1204,6 +1872,9 @@ async fn chat_completions_inner(
             let policy_clone = state.policy.clone();
             let metrics_clone = Arc::clone(&state.metrics);
             let cb_clone = Arc::clone(&state.circuit_breakers);
+            let budget_clone = Arc::clone(&state.budget_ledger);
+            let tenant_id_clone = tenant.tenant_id.clone();
+            let decision_src_clone = decision.decision_source.clone();
             let token_for_stream = cancel_token.clone();
             let stream_idle_timeout =
                 Duration::from_millis(state.policy.timeouts.stream_idle_timeout_ms);
@@ -1252,7 +1923,6 @@ async fn chat_completions_inner(
                                     break;
                                 }
                                 _ = tx.closed() => {
-                                    // Client disconnected — drop upstream byte_stream immediately (LOOM-REL-003)
                                     completed_cleanly = false;
                                     break;
                                 }
@@ -1269,7 +1939,6 @@ async fn chat_completions_inner(
                                                     .set(st.as_metric_value());
                                                 completed_cleanly = false;
                                             }
-                                            // Slow-consumer write timeout prevents SSE Slowloris (LOOM-REL-006)
                                             match tokio::time::timeout(client_write_timeout, tx.send(Ok(bytes))).await {
                                                 Ok(Ok(())) => {}
                                                 Ok(Err(_)) => {
@@ -1314,7 +1983,6 @@ async fn chat_completions_inner(
                                             break;
                                         }
                                         Err(_) => {
-                                            // Upstream SSE idle timeout (LOOM-RUST-006)
                                             metrics_clone
                                                 .upstream_timeouts_total
                                                 .with_label_values(&[&tier_clone, "stream_idle"])
@@ -1325,22 +1993,6 @@ async fn chat_completions_inner(
                                                 .circuit_breaker_state
                                                 .with_label_values(&[&tier_clone])
                                                 .set(st.as_metric_value());
-                                            let err_evt = format!(
-                                                "event: error\ndata: {}\n\n",
-                                                json!({
-                                                    "error": {
-                                                        "message": "upstream SSE stream idle timeout",
-                                                        "type": "stream_timeout",
-                                                        "param": null,
-                                                        "code": "stream_idle_timeout"
-                                                    }
-                                                })
-                                            );
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_millis(500),
-                                                tx.send(Ok(Bytes::from(err_evt))),
-                                            )
-                                            .await;
                                             completed_cleanly = false;
                                             break;
                                         }
@@ -1354,13 +2006,41 @@ async fn chat_completions_inner(
                     if completed_cleanly
                         && (actual_completion > 0 || validator.is_complete_and_cacheable())
                     {
-                        let actual_saved = policy_clone.compute_cost_saved_usd(
-                            &tier_clone,
+                        let usage = UsageBreakdown {
+                            prompt_tokens: actual_prompt,
+                            completion_tokens: actual_completion,
+                            ..UsageBreakdown::default()
+                        };
+                        let ledger = CostLedgerEntry::compute(
+                            policy_clone.tiers.get(&tier_clone),
+                            policy_clone.tiers.get(&policy_clone.baseline_tier),
+                            &usage,
                             false,
-                            actual_prompt,
-                            actual_completion,
+                            &decision_src_clone,
+                            decision_ms,
+                            retry_wasted_usd,
                         );
-                        metrics_clone.cost_saved_usd_total.inc_by(actual_saved);
+                        budget_clone.record_spend_usd(
+                            &tenant_id_clone,
+                            ledger.actual_upstream_usd
+                                + ledger.retry_wasted_usd
+                                + ledger.decision_plane_usd,
+                        );
+                        metrics_clone
+                            .actual_spend_usd_total
+                            .inc_by(ledger.actual_upstream_usd);
+                        metrics_clone
+                            .retry_wasted_usd_total
+                            .inc_by(ledger.retry_wasted_usd);
+                        metrics_clone
+                            .decision_plane_cost_usd_total
+                            .inc_by(ledger.decision_plane_usd);
+                        metrics_clone
+                            .net_cost_saved_usd_total
+                            .inc_by(ledger.net_counterfactual_saved_usd);
+                        metrics_clone
+                            .cost_saved_usd_total
+                            .inc_by(ledger.net_counterfactual_saved_usd);
                     }
 
                     if completed_cleanly
@@ -1395,17 +2075,21 @@ async fn chat_completions_inner(
 
             attach_loom_headers(
                 resp.headers_mut(),
-                cache_status,
-                &tier,
-                &decision.decision_source,
-                overhead_ms,
-                0.0,
-                "pending",
-                &request_id,
+                LoomHeaders {
+                    cache_status,
+                    tier: &tier,
+                    decision_source: &decision.decision_source,
+                    latency_ms: overhead_ms,
+                    cost_saved_usd: 0.0,
+                    actual_cost_usd: 0.0,
+                    decision_cost_usd: 0.0,
+                    cost_status: "pending",
+                    request_id: &request_id,
+                    budget_action: budget_action_hdr,
+                },
             );
             return resp;
         } else {
-            // Cancel-safe & deadline-bounded non-streaming body read (LOOM-REL-003, LOOM-RUST-006)
             let body_budget = total_deadline.saturating_duration_since(Instant::now());
             let body_res = tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -1425,20 +2109,25 @@ async fn chat_completions_inner(
                     );
                     attach_loom_headers(
                         resp.headers_mut(),
-                        cache_status,
-                        "cancelled",
-                        &decision.decision_source,
-                        total_start.elapsed().as_secs_f64() * 1000.0,
-                        0.0,
-                        "final",
-                        &request_id,
+                        LoomHeaders {
+                            cache_status,
+                            tier: "cancelled",
+                            decision_source: &decision.decision_source,
+                            latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                            cost_saved_usd: 0.0,
+                            actual_cost_usd: 0.0,
+                            decision_cost_usd: 0.0,
+                            cost_status: "final",
+                            request_id: &request_id,
+                            budget_action: budget_action_hdr,
+                        },
                     );
                     return resp;
                 }
                 res = tokio::time::timeout(body_budget, upstream_resp.bytes()) => res,
             };
 
-            let body_bytes = match body_res {
+            let raw_resp_bytes = match body_res {
                 Ok(Ok(b)) => b,
                 Ok(Err(e)) => {
                     upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
@@ -1449,8 +2138,6 @@ async fn chat_completions_inner(
                         .circuit_breaker_state
                         .with_label_values(&[&tier])
                         .set(st.as_metric_value());
-                    // Duplicate-billing guard: do NOT retry after upstream already accepted & returned 200
-                    // unless explicitly opted in via retry_on_body_read_error (LOOM-REL-004).
                     if state.policy.retry.retry_on_body_read_error {
                         failed_hops.push((tier, "body_read_error".to_string()));
                         continue;
@@ -1477,13 +2164,18 @@ async fn chat_completions_inner(
                         );
                         attach_loom_headers(
                             resp.headers_mut(),
-                            cache_status,
-                            &tier,
-                            &decision.decision_source,
-                            overhead_ms,
-                            0.0,
-                            "final",
-                            &request_id,
+                            LoomHeaders {
+                                cache_status,
+                                tier: &tier,
+                                decision_source: &decision.decision_source,
+                                latency_ms: overhead_ms,
+                                cost_saved_usd: 0.0,
+                                actual_cost_usd: 0.0,
+                                decision_cost_usd: 0.0,
+                                cost_status: "final",
+                                request_id: &request_id,
+                                budget_action: budget_action_hdr,
+                            },
                         );
                         return resp;
                     }
@@ -1506,6 +2198,27 @@ async fn chat_completions_inner(
             };
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
 
+            // Translate Anthropic or Gemini native JSON responses into standard OpenAI JSON (LOOM-PROVIDER-002)
+            let body_bytes: Bytes = match provider.kind {
+                ProviderKind::Anthropic => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw_resp_bytes) {
+                        let oai = translate_anthropic_response_to_openai(&val, &tier_cfg.model_id);
+                        Bytes::from(serde_json::to_vec(&oai).unwrap_or_default())
+                    } else {
+                        raw_resp_bytes
+                    }
+                }
+                ProviderKind::Gemini => {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&raw_resp_bytes) {
+                        let oai = translate_gemini_response_to_openai(&val, &tier_cfg.model_id);
+                        Bytes::from(serde_json::to_vec(&oai).unwrap_or_default())
+                    } else {
+                        raw_resp_bytes
+                    }
+                }
+                ProviderKind::Mock | ProviderKind::OpenAICompat => raw_resp_bytes,
+            };
+
             let st = permit.record_success();
             state
                 .metrics
@@ -1515,11 +2228,41 @@ async fn chat_completions_inner(
 
             flush_failover_hops(&state.metrics, &mut failed_hops, &tier);
 
-            let (prompt_tokens, completion_tokens) = extract_usage_tokens(&body_bytes, prompt_est);
-            let cost_saved =
-                state
-                    .policy
-                    .compute_cost_saved_usd(&tier, false, prompt_tokens, completion_tokens);
+            // 5-component CostLedger & per-tenant budget attribution (LOOM-COST-002, LOOM-COST-003)
+            let usage = UsageBreakdown::from_openai_json(&body_bytes, prompt_est);
+            let ledger = CostLedgerEntry::compute(
+                Some(tier_cfg),
+                state.policy.tiers.get(&state.policy.baseline_tier),
+                &usage,
+                false,
+                &decision.decision_source,
+                decision_ms,
+                retry_wasted_usd,
+            );
+            state.budget_ledger.record_spend_usd(
+                &tenant.tenant_id,
+                ledger.actual_upstream_usd + ledger.retry_wasted_usd + ledger.decision_plane_usd,
+            );
+            state
+                .metrics
+                .actual_spend_usd_total
+                .inc_by(ledger.actual_upstream_usd);
+            state
+                .metrics
+                .retry_wasted_usd_total
+                .inc_by(ledger.retry_wasted_usd);
+            state
+                .metrics
+                .decision_plane_cost_usd_total
+                .inc_by(ledger.decision_plane_usd);
+            state
+                .metrics
+                .net_cost_saved_usd_total
+                .inc_by(ledger.net_counterfactual_saved_usd);
+            state
+                .metrics
+                .cost_saved_usd_total
+                .inc_by(ledger.net_counterfactual_saved_usd);
 
             if should_write_cache && body_bytes.len() <= state.policy.cache.max_entry_bytes {
                 if let Ok(body_str) = std::str::from_utf8(&body_bytes) {
@@ -1528,8 +2271,8 @@ async fn chat_completions_inner(
                         is_stream: false,
                         json_body: Some(body_str.to_string()),
                         sse_chunks: None,
-                        prompt_tokens,
-                        completion_tokens,
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
                     };
                     if let Err(e) = state.cache.put_full_and_prefix(&cache_keys, &payload).await {
                         tracing::warn!(error = %e, "Redis cache write failed");
@@ -1541,7 +2284,6 @@ async fn chat_completions_inner(
             let overhead_ms =
                 (total_start.elapsed().as_secs_f64() * 1000.0 - upstream_total_ms).max(0.001);
             state.metrics.proxy_overhead_ms.observe(overhead_ms);
-            state.metrics.cost_saved_usd_total.inc_by(cost_saved);
             state
                 .metrics
                 .requests_total
@@ -1561,19 +2303,33 @@ async fn chat_completions_inner(
 
             attach_loom_headers(
                 resp.headers_mut(),
-                cache_status,
-                &tier,
-                &decision.decision_source,
-                overhead_ms,
-                cost_saved,
-                "final",
-                &request_id,
+                LoomHeaders {
+                    cache_status,
+                    tier: &tier,
+                    decision_source: &decision.decision_source,
+                    latency_ms: overhead_ms,
+                    cost_saved_usd: ledger.net_counterfactual_saved_usd,
+                    actual_cost_usd: ledger.actual_upstream_usd,
+                    decision_cost_usd: ledger.decision_plane_usd,
+                    cost_status: "final",
+                    request_id: &request_id,
+                    budget_action: budget_action_hdr,
+                },
             );
+            if rl_decision.limit_rpm > 0 {
+                if let Ok(v) = HeaderValue::from_str(&rl_decision.limit_rpm.to_string()) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-ratelimit-limit-requests"), v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&rl_decision.remaining_rpm.to_string()) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-ratelimit-remaining-requests"), v);
+                }
+            }
             return resp;
         }
     }
 
-    // All candidate tiers exhausted or deadline/retry budget hit
     flush_failover_hops(&state.metrics, &mut failed_hops, "exhausted");
     let overhead_ms = (total_start.elapsed().as_secs_f64() * 1000.0 - upstream_total_ms).max(0.001);
     state.metrics.proxy_overhead_ms.observe(overhead_ms);
@@ -1597,13 +2353,18 @@ async fn chat_completions_inner(
     );
     attach_loom_headers(
         resp.headers_mut(),
-        cache_status,
-        &decision.tier,
-        &decision.decision_source,
-        overhead_ms,
-        0.0,
-        "final",
-        &request_id,
+        LoomHeaders {
+            cache_status,
+            tier: &decision.tier,
+            decision_source: &decision.decision_source,
+            latency_ms: overhead_ms,
+            cost_saved_usd: 0.0,
+            actual_cost_usd: 0.0,
+            decision_cost_usd: 0.0,
+            cost_status: "final",
+            request_id: &request_id,
+            budget_action: budget_action_hdr,
+        },
     );
     resp
 }

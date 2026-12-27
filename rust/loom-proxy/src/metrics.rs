@@ -23,6 +23,13 @@ pub struct LoomMetrics {
     pub slow_consumer_aborts_total: IntCounter,
     pub retry_budget_exhausted_total: IntCounter,
     pub upstream_timeouts_total: CounterVec,
+    pub actual_spend_usd_total: Counter,
+    pub retry_wasted_usd_total: Counter,
+    pub decision_plane_cost_usd_total: Counter,
+    pub net_cost_saved_usd_total: Counter,
+    pub cancellation_avoided_usd_total: Counter,
+    pub budget_actions_total: CounterVec,
+    pub capability_rejections_total: IntCounter,
 }
 
 impl LoomMetrics {
@@ -167,6 +174,51 @@ impl LoomMetrics {
         )
         .expect("upstream_timeouts_total");
 
+        let actual_spend_usd_total = Counter::new(
+            "loom_actual_spend_usd_total",
+            "Measured actual upstream inference spend in USD (including cached/reasoning tokens)",
+        )
+        .expect("actual_spend_usd_total");
+
+        let retry_wasted_usd_total = Counter::new(
+            "loom_retry_wasted_usd_total",
+            "Estimated USD spent on failed/retried upstream attempts",
+        )
+        .expect("retry_wasted_usd_total");
+
+        let decision_plane_cost_usd_total = Counter::new(
+            "loom_decision_plane_cost_usd_total",
+            "Decision-plane routing expenditure in USD (Gemini API + amortized local compute)",
+        )
+        .expect("decision_plane_cost_usd_total");
+
+        let net_cost_saved_usd_total = Counter::new(
+            "loom_net_cost_saved_usd_total",
+            "Net counterfactual USD saved after subtracting actual upstream, retry, and router costs",
+        )
+        .expect("net_cost_saved_usd_total");
+
+        let cancellation_avoided_usd_total = Counter::new(
+            "loom_cancellation_avoided_usd_total",
+            "Estimated USD saved by cancelling superseded in-flight requests",
+        )
+        .expect("cancellation_avoided_usd_total");
+
+        let budget_actions_total = CounterVec::new(
+            Opts::new(
+                "loom_budget_actions_total",
+                "Per-tenant budget enforcement actions (downgraded, hard_capped)",
+            ),
+            &["action"],
+        )
+        .expect("budget_actions_total");
+
+        let capability_rejections_total = IntCounter::new(
+            "loom_capability_rejections_total",
+            "Requests rejected with HTTP 422 because no configured tier met hard capability/context requirements",
+        )
+        .expect("capability_rejections_total");
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry
             .register(Box::new(proxy_overhead_ms.clone()))
@@ -217,6 +269,27 @@ impl LoomMetrics {
         registry
             .register(Box::new(upstream_timeouts_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(actual_spend_usd_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(retry_wasted_usd_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(decision_plane_cost_usd_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(net_cost_saved_usd_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(cancellation_avoided_usd_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(budget_actions_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(capability_rejections_total.clone()))
+            .unwrap();
 
         Self {
             registry,
@@ -238,6 +311,13 @@ impl LoomMetrics {
             slow_consumer_aborts_total,
             retry_budget_exhausted_total,
             upstream_timeouts_total,
+            actual_spend_usd_total,
+            retry_wasted_usd_total,
+            decision_plane_cost_usd_total,
+            net_cost_saved_usd_total,
+            cancellation_avoided_usd_total,
+            budget_actions_total,
+            capability_rejections_total,
         }
     }
 

@@ -25,12 +25,44 @@ from loom_eval.dataset import EvalSample, load_eval_dataset
 TIERS: tuple[str, ...] = ("local_small", "local_medium", "frontier_reasoning")
 TIER_RANK: dict[str, int] = {t: i for i, t in enumerate(TIERS)}
 
-# Pricing from configs/routing_policy.yaml (USD per 1M tokens)
-TIER_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
-    "local_small": (0.05, 0.10),
-    "local_medium": (0.25, 0.60),
-    "frontier_reasoning": (5.00, 15.00),
-}
+def _load_tier_pricing_from_catalog() -> dict[str, tuple[float, float]]:
+    defaults: dict[str, tuple[float, float]] = {
+        "local_small": (0.05, 0.10),
+        "local_medium": (0.25, 0.60),
+        "frontier_reasoning": (5.00, 15.00),
+    }
+    model_map = {
+        "local_small": "loom-local-small-8b",
+        "local_medium": "loom-local-medium-32b",
+        "frontier_reasoning": "loom-frontier-reasoning",
+    }
+    candidates = [
+        Path(__file__).resolve().parents[2] / "configs" / "pricing_catalog.json",
+        Path("configs/pricing_catalog.json"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                catalog = json.loads(path.read_text(encoding="utf-8"))
+                models = catalog.get("models", {})
+                loaded: dict[str, tuple[float, float]] = {}
+                for tier, model_id in model_map.items():
+                    if model_id in models:
+                        m = models[model_id]
+                        loaded[tier] = (
+                            float(m["input_cost_per_1m_usd"]),
+                            float(m["output_cost_per_1m_usd"]),
+                        )
+                    else:
+                        loaded[tier] = defaults[tier]
+                return loaded
+            except Exception:
+                return defaults
+    return defaults
+
+
+# Pricing loaded from shared configs/pricing_catalog.json (USD per 1M tokens)
+TIER_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = _load_tier_pricing_from_catalog()
 AVG_INPUT_TOKENS = 500
 AVG_OUTPUT_TOKENS = 250
 
