@@ -1,10 +1,12 @@
 pub mod auth;
+pub mod billing;
 pub mod cache;
 pub mod cancel;
 pub mod circuit_breaker;
 pub mod config;
 pub mod cost;
 pub mod edge_guard;
+pub mod egress;
 pub mod engine_probe;
 pub mod fast_router;
 pub mod metrics;
@@ -13,6 +15,7 @@ pub mod proxy;
 pub mod router_client;
 pub mod security;
 pub mod sse;
+pub mod tokenizer;
 pub mod types;
 
 use axum::routing::{get, post};
@@ -21,8 +24,10 @@ use std::sync::Arc;
 
 use crate::auth::build_cors_layer;
 use crate::proxy::{
-    admin_audit_log, admin_revoke_key, admin_rotate_key, chat_completions, embeddings, healthz,
-    list_models, metrics_handler, readyz, responses, ProxyState,
+    admin_audit_log, admin_cache_purge, admin_decide_explain, admin_policy, admin_policy_validate,
+    admin_providers_health, admin_reload_policy, admin_revoke_key, admin_rotate_key, admin_traces,
+    chat_completions, embeddings, healthz, list_models, metrics_handler, readyz, responses,
+    ProxyState,
 };
 
 pub fn build_router(state: Arc<ProxyState>) -> Router {
@@ -35,6 +40,13 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/admin/keys/revoke", post(admin_revoke_key))
         .route("/admin/keys/rotate", post(admin_rotate_key))
         .route("/admin/audit", get(admin_audit_log))
+        .route("/admin/reload", post(admin_reload_policy))
+        .route("/admin/policy", get(admin_policy))
+        .route("/admin/policy/validate", post(admin_policy_validate))
+        .route("/admin/providers/health", get(admin_providers_health))
+        .route("/admin/traces", get(admin_traces))
+        .route("/admin/cache/purge", post(admin_cache_purge))
+        .route("/admin/decide/explain", post(admin_decide_explain))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))

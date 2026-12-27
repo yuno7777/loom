@@ -561,6 +561,7 @@ pub struct PrefixCache {
     backend: CacheBackend,
     l1: Option<MokaCache<String, Arc<CachedPayload>>>,
     l1_prefix_sticky: Option<MokaCache<String, String>>,
+    tenant_epochs: Arc<DashMap<String, u64>>,
     ttl_seconds: u64,
     prefix_window: usize,
     canonicalization: CanonicalizationMode,
@@ -636,6 +637,7 @@ impl PrefixCache {
             compression_min_bytes: 1024,
             tier_ttls: std::collections::HashMap::new(),
             prompt_cache_min_tokens: 1024,
+            hide_cache_headers_for_unprivileged: false,
         };
         policy.enabled = enabled;
         Self::connect_with_policy(redis_url, &policy).await
@@ -650,6 +652,7 @@ impl PrefixCache {
                 backend: CacheBackend::Disabled,
                 l1: None,
                 l1_prefix_sticky: None,
+                tenant_epochs: Arc::new(DashMap::new()),
                 ttl_seconds: policy.ttl_seconds,
                 prefix_window: policy.prefix_window_messages,
                 canonicalization: policy.canonicalization,
@@ -667,6 +670,7 @@ impl PrefixCache {
                 backend: CacheBackend::Disabled,
                 l1,
                 l1_prefix_sticky,
+                tenant_epochs: Arc::new(DashMap::new()),
                 ttl_seconds: policy.ttl_seconds,
                 prefix_window: policy.prefix_window_messages,
                 canonicalization: policy.canonicalization,
@@ -719,6 +723,7 @@ impl PrefixCache {
             },
             l1,
             l1_prefix_sticky,
+            tenant_epochs: Arc::new(DashMap::new()),
             ttl_seconds: policy.ttl_seconds,
             prefix_window: policy.prefix_window_messages,
             canonicalization: policy.canonicalization,
@@ -742,6 +747,7 @@ impl PrefixCache {
             backend: CacheBackend::Memory(Arc::new(DashMap::new())),
             l1: build_l1_cache(l1_max_memory_bytes, ttl_seconds),
             l1_prefix_sticky: Some(build_l1_prefix_cache(ttl_seconds)),
+            tenant_epochs: Arc::new(DashMap::new()),
             ttl_seconds,
             prefix_window,
             canonicalization: CanonicalizationMode::Strict,
@@ -756,6 +762,7 @@ impl PrefixCache {
             backend: CacheBackend::Disabled,
             l1: None,
             l1_prefix_sticky: None,
+            tenant_epochs: Arc::new(DashMap::new()),
             ttl_seconds: 3600,
             prefix_window: 4,
             canonicalization: CanonicalizationMode::Strict,
@@ -763,6 +770,40 @@ impl PrefixCache {
             max_entry_bytes: 256 * 1024,
             compression_min_bytes: 1024,
         }
+    }
+
+    /// O(1) instant tenant cache invalidation by bumping per-tenant generation epoch
+    /// without KEYS/SCAN stalls or cross-tenant interference (LOOM-CACHE-010).
+    pub async fn purge_tenant_epoch(&self, tenant_namespace: &str) -> u64 {
+        let clean_ns = sanitize_key_segment(tenant_namespace);
+        let mut next_epoch = {
+            let mut entry = self.tenant_epochs.entry(clean_ns.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        if let CacheBackend::Redis { conn, .. } = &self.backend {
+            let maybe_mgr = conn.read().await.clone();
+            if let Some(mut mgr) = maybe_mgr {
+                let redis_key = format!("loom:epoch:{clean_ns}");
+                if let Ok(Ok(val)) = tokio::time::timeout(
+                    self.redis_timeout,
+                    redis::cmd("INCR")
+                        .arg(&redis_key)
+                        .query_async::<u64>(&mut mgr),
+                )
+                .await
+                {
+                    next_epoch = val.max(next_epoch);
+                    self.tenant_epochs.insert(clean_ns, next_epoch);
+                }
+            }
+        }
+        next_epoch
+    }
+
+    pub fn current_tenant_epoch(&self, tenant_namespace: &str) -> u64 {
+        let clean_ns = sanitize_key_segment(tenant_namespace);
+        self.tenant_epochs.get(&clean_ns).map(|v| *v).unwrap_or(0)
     }
 
     pub fn is_redis_connected(&self) -> bool {
@@ -786,8 +827,14 @@ impl PrefixCache {
         safety_policy_epoch: &str,
         req: &ChatCompletionRequest,
     ) -> CacheKeys {
+        let gen = self.current_tenant_epoch(tenant_namespace);
+        let effective_ns = if gen == 0 {
+            tenant_namespace.to_string()
+        } else {
+            format!("{tenant_namespace}_g{gen}")
+        };
         compute_cache_keys_v2(
-            tenant_namespace,
+            &effective_ns,
             routing_policy_epoch,
             safety_policy_epoch,
             req,

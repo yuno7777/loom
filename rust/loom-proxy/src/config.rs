@@ -254,6 +254,8 @@ pub struct CachePolicy {
     pub tier_ttls: HashMap<String, u64>,
     #[serde(default = "default_prompt_cache_min_tokens")]
     pub prompt_cache_min_tokens: u64,
+    #[serde(default)]
+    pub hide_cache_headers_for_unprivileged: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -361,9 +363,61 @@ pub struct RoutingPolicy {
 impl RoutingPolicy {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let raw = std::fs::read_to_string(path)?;
-        let expanded = expand_env_vars(&raw);
-        let policy: Self = serde_yaml::from_str(&expanded)?;
+        Self::from_yaml_str(&raw)
+    }
+
+    pub fn from_yaml_str(raw: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let expanded = expand_env_vars(raw);
+        let policy: Self = serde_yaml_ng::from_str(&expanded)?;
+        policy.validate().map_err(|errs| errs.join("; "))?;
         Ok(policy)
+    }
+
+    /// Validates routing policy invariants before startup or hot reload (LOOM-RUST-011, LOOM-UI-004).
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.tiers.is_empty() {
+            errors.push("policy must define at least one tier".to_string());
+        }
+        if !self.tiers.contains_key(&self.baseline_tier) {
+            errors.push(format!(
+                "baseline_tier '{}' does not exist in tiers",
+                self.baseline_tier
+            ));
+        }
+        if !self.tiers.contains_key(&self.cascade.safe_default_tier) {
+            errors.push(format!(
+                "cascade.safe_default_tier '{}' does not exist in tiers",
+                self.cascade.safe_default_tier
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.cascade.local_confidence_threshold) {
+            errors.push("cascade.local_confidence_threshold must be in [0.0, 1.0]".to_string());
+        }
+        if !(0.0..=1.0).contains(&self.cascade.injection_probability_threshold) {
+            errors
+                .push("cascade.injection_probability_threshold must be in [0.0, 1.0]".to_string());
+        }
+        for (name, t) in &self.tiers {
+            if t.model_id.trim().is_empty() {
+                errors.push(format!("tier '{name}' has empty model_id"));
+            }
+            if t.input_cost_per_1m_usd < 0.0 || t.output_cost_per_1m_usd < 0.0 {
+                errors.push(format!("tier '{name}' has negative pricing"));
+            }
+            for hop in &t.failover_chain {
+                if !self.tiers.contains_key(hop) {
+                    errors.push(format!(
+                        "tier '{name}' failover_chain references unknown tier '{hop}'"
+                    ));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     pub fn compute_cost_saved_usd(
@@ -493,6 +547,7 @@ impl RoutingPolicy {
                 compression_min_bytes: default_compression_min_bytes(),
                 tier_ttls: HashMap::new(),
                 prompt_cache_min_tokens: default_prompt_cache_min_tokens(),
+                hide_cache_headers_for_unprivileged: false,
             },
             circuit_breaker: CircuitBreakerPolicy {
                 failure_threshold: 5,
@@ -550,10 +605,13 @@ pub struct ProxyConfig {
     pub port: u16,
     pub brain_url: String,
     pub redis_url: Option<String>,
+    pub policy_path: String,
     pub policy: RoutingPolicy,
     pub allow_test_hooks: bool,
     pub allow_private_upstreams: bool,
     pub embedded_router: bool,
+    pub egress_redaction_enabled: bool,
+    pub billing_jsonl_path: Option<String>,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
@@ -589,6 +647,17 @@ impl ProxyConfig {
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let egress_redaction_enabled = std::env::var("LOOM_EGRESS_REDACTION")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let billing_jsonl_path = std::env::var("LOOM_BILLING_JSONL_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let hide_cache_headers = std::env::var("LOOM_HIDE_CACHE_HEADERS")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let auth = AuthConfig::from_env();
         let cors_allowed_origins = std::env::var("LOOM_CORS_ALLOWED_ORIGINS")
             .ok()
@@ -612,22 +681,28 @@ impl ProxyConfig {
             .and_then(|s| s.parse().ok())
             .unwrap_or(30);
 
-        let policy = match RoutingPolicy::from_file(&policy_path) {
+        let mut policy = match RoutingPolicy::from_file(&policy_path) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(path = %policy_path, error = %e, "Failed to load routing_policy.yaml; using built-in default");
                 RoutingPolicy::fallback_default(&upstream_url)
             }
         };
+        if hide_cache_headers {
+            policy.cache.hide_cache_headers_for_unprivileged = true;
+        }
 
         Self {
             port,
             brain_url,
             redis_url,
+            policy_path,
             policy,
             allow_test_hooks,
             allow_private_upstreams: !ssrf_strict,
             embedded_router,
+            egress_redaction_enabled,
+            billing_jsonl_path,
             auth,
             cors_allowed_origins,
             max_body_bytes,

@@ -875,8 +875,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loom-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "base64 0.22.1",
  "blake3",
@@ -892,10 +893,9 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "serde_yaml",
+ "serde_yaml_ng",
  "sha2",
  "subtle",
- "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -962,16 +962,15 @@ dependencies = [
 
 [[package]]
 name = "mock-upstream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures",
  "rand 0.8.8",
  "serde",
  "serde_json",
- "serde_yaml",
+ "serde_yaml_ng",
  "tokio",
- "tokio-stream",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1518,10 +1517,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
+name = "serde_yaml_ng"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
 dependencies = [
  "indexmap",
  "itoa",

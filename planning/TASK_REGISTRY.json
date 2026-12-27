@@ -478,7 +478,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "ProxyState stores RoutingPolicy immutably at startup; updating tier pricing, failover chains, model endpoints, or thresholds requires restarting loom-proxy and dropping connections.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:24, 68",
@@ -522,7 +522,7 @@
       "priority": "P2",
       "kind": "confirmed_defect",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Cargo emits warnings for unused thiserror (loom-proxy), unused tokio-stream (mock-upstream), unused workspace.package.authors, compiles deprecated serde_yaml v0.9.34+deprecated, enables tokio features=[\"full\"] unnecessarily, installs libssl-dev in Dockerfiles despite using rustls, and builds unstripped 11 MB release binaries without LTO.",
       "evidence": [
         "Cargo.toml:12, rust/loom-proxy/Cargo.toml:9,18,21,23,27, rust/mock-upstream/Cargo.toml:10",
@@ -2367,7 +2367,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "estimate_prompt_tokens uses naive chars / 4 (types.rs:64-74), which misestimates non-English, JSON, and code prompts by 2\u20133x\u2014breaking context-window enforcement and pre-flight budget checks.",
       "evidence": [
         "rust/loom-proxy/src/types.rs:64-74",
@@ -2624,7 +2624,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "OverviewView & BenchmarksView hardcode static Phase 5 laptop numbers; MonitoringView:85 silently displays a fake \"71.2%\" cache hit rate even when connected to a live proxy with 0 requests; PlaygroundView initializes with fake DEFAULT_RESULT and references non-existent bench/results/phase4_e2e_verification.log.",
       "evidence": [
         "frontend/src/views/MonitoringView.tsx:85, 181, 195-201, 211, 225",
@@ -2668,7 +2668,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "App.tsx polls health/metrics only once on mount; loomApi.ts:211-212 buffers SSE responses via await res.text() instead of streaming tokens incrementally; loom-proxy has no read-only introspection endpoint for active policy/providers/recent traces, so OverviewView hardcodes TIER_POLICIES and PlaygroundView cannot show confidence, class probabilities, or escalation reason.",
       "evidence": [
         "frontend/src/App.tsx:83-85",
@@ -2715,7 +2715,7 @@
       "priority": "P2",
       "kind": "confirmed_defect",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "frontend relies strictly on Vite dev-server /api/* proxy rules (no production Dockerfile/Nginx reverse proxy, absent from docker-compose.yml), bundles 1,617 kB (506 kB gzip) into a single JS chunk, has no console authentication, and allows one-click unconfirmed chaos profile switching.",
       "evidence": [
         "frontend/vite.config.ts:9-26",
@@ -2761,7 +2761,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Console lacks visibility into multi-provider health/EWMA TTFT, L1 vs L2 vs prefix-affinity cache analytics, per-tenant budget utilization, model comparison, and dry-run routing_policy.yaml validation.",
       "evidence": [
         "frontend/src/views/OverviewView.tsx",
@@ -2805,7 +2805,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "python/pyproject.toml bundles loom_brain, loom_sdk, and loom_eval into a single package (loom-control-plane) requiring torch>=2.3, transformers>=4.48, laya, fastapi, uvicorn, and 4.58 GB of nvidia-* CUDA wheels\u2014making pip/uv install of the thin HTTP client completely unusable for application developers.",
       "evidence": [
         "python/pyproject.toml:1-35",
@@ -2846,7 +2846,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom_sdk/client.py lacks api_key/Bearer auth, omits tools/tool_choice/response_format/top_p/seed/kwargs, raises raw httpx.HTTPStatusError instead of typed Loom errors (400 policy_violation, 499 cancelled, 502 upstream_unavailable), drops SSE usage chunks, and crashes with unhandled json.JSONDecodeError on malformed SSE lines.",
       "evidence": [
         "python/loom_sdk/client.py:82-101, 106-283"
@@ -2933,7 +2933,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "python/Dockerfile runs `uv sync --frozen --no-dev` against a lockfile containing 4.58 GB of nvidia-* CUDA 13 wheels even when LOOM_DEVICE=cpu, creating bloated multi-GB images and slow builds; Rust Dockerfiles recompile all crates from scratch on any source edit (no cargo-chef) and install unnecessary libssl-dev.",
       "evidence": [
         "python/Dockerfile:14, 17",
@@ -2979,7 +2979,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Loom has no distributed tracing (no W3C traceparent propagation across proxy -> brain -> upstream, no OpenTelemetry GenAI gen_ai.* attributes); loom-proxy lacks a /readyz probe distinguishing liveness from readiness/draining; deploy/grafana/provisioning/datasources/prometheus.yml omits explicit `uid: Prometheus` referenced by loom_overview.json:15.",
       "evidence": [
         "deploy/grafana/provisioning/datasources/prometheus.yml:1-10 vs deploy/grafana/provisioning/dashboards/loom_overview.json:15",
@@ -3546,7 +3546,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Loom performs zero egress scanning on upstream completions/error payloads (risking accidental credential/PII leakage) and treats untrusted role=\"tool\" outputs identically to user chat without indirect-injection framing or tool-scope restrictions.",
       "evidence": [
         "python/loom_brain/heuristics.py:93-105",
@@ -3679,7 +3679,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Operators have no way to purge poisoned or stale cache entries by tenant/model/key without flushing all of Redis (`FLUSHDB`), and exposing `X-Loom-Cache: HIT` unconditionally can enable cross-user existence probing when tenants opt into shared pools.",
       "evidence": [
         "rust/loom-proxy/src/cache.rs:211-239",
@@ -3979,7 +3979,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Prometheus counters reset on process restart and cannot safely carry high-cardinality `(request_id, tenant_id, api_key_id, model, workload_tag)` labels required for financial auditing and customer billing.",
       "evidence": [
         "rust/loom-proxy/src/metrics.rs:25-97"
@@ -4064,7 +4064,7 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M6",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Operators tuning confidence thresholds, cascade policies, or candidate models cannot compare routing decisions or side-by-side tier outputs interactively from the console.",
       "evidence": [
         "frontend/src/views/PlaygroundView.tsx:183-332"

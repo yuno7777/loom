@@ -34,6 +34,9 @@ pub struct LoomMetrics {
     pub singleflight_coalesced_total: IntCounter,
     pub kv_affinity_hits_total: IntCounter,
     pub provider_prompt_cache_injected_total: IntCounter,
+    pub egress_redactions_total: IntCounter,
+    pub indirect_tool_injections_total: IntCounter,
+    pub config_reloads_total: IntCounter,
 }
 
 impl LoomMetrics {
@@ -247,6 +250,24 @@ impl LoomMetrics {
         )
         .expect("provider_prompt_cache_injected_total");
 
+        let egress_redactions_total = IntCounter::new(
+            "loom_egress_redactions_total",
+            "Total secrets or PII spans redacted from outbound inference responses",
+        )
+        .expect("egress_redactions_total");
+
+        let indirect_tool_injections_total = IntCounter::new(
+            "loom_indirect_tool_injections_total",
+            "Total indirect prompt-injection attempts detected inside role=tool outputs",
+        )
+        .expect("indirect_tool_injections_total");
+
+        let config_reloads_total = IntCounter::new(
+            "loom_config_reloads_total",
+            "Total successful atomic hot configuration reloads via ArcSwap",
+        )
+        .expect("config_reloads_total");
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry
             .register(Box::new(proxy_overhead_ms.clone()))
@@ -330,6 +351,15 @@ impl LoomMetrics {
         registry
             .register(Box::new(provider_prompt_cache_injected_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(egress_redactions_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(indirect_tool_injections_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(config_reloads_total.clone()))
+            .unwrap();
 
         Self {
             registry,
@@ -362,6 +392,9 @@ impl LoomMetrics {
             singleflight_coalesced_total,
             kv_affinity_hits_total,
             provider_prompt_cache_injected_total,
+            egress_redactions_total,
+            indirect_tool_injections_total,
+            config_reloads_total,
         }
     }
 

@@ -85,7 +85,7 @@ pub struct ChaosConfig {
 impl ChaosConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
-        let cfg: Self = serde_yaml::from_str(&content)?;
+        let cfg: Self = serde_yaml_ng::from_str(&content)?;
         Ok(cfg)
     }
 

@@ -32,19 +32,53 @@ async fn shutdown_signal(state: Arc<ProxyState>) {
     state.begin_drain();
 }
 
+#[cfg(unix)]
+fn spawn_sighup_reloader(state: Arc<ProxyState>) {
+    tokio::spawn(async move {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            while sig.recv().await.is_some() {
+                match state.reload_policy_from_disk() {
+                    Ok(ver) => {
+                        tracing::info!(policy_version = %ver, "Hot-reloaded routing policy on SIGHUP")
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "Failed to hot-reload routing policy on SIGHUP; preserving active policy")
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,loom_proxy=info"));
+    let json_logs = std::env::var("LOOM_LOG_FORMAT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    if json_logs {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,loom_proxy=info")),
-        )
-        .init();
+    init_tracing();
 
     let cfg = ProxyConfig::from_env();
     let port = cfg.port;
     let grace_secs = cfg.shutdown_grace_secs;
     let state = ProxyState::from_config(cfg).await;
+
+    #[cfg(unix)]
+    spawn_sighup_reloader(Arc::clone(&state));
+
     let app = build_router(Arc::clone(&state));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

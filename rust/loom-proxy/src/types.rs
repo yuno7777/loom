@@ -138,26 +138,30 @@ impl ChatCompletionRequest {
         false
     }
 
-    /// Rough token estimate when upstream usage is unavailable.
+    /// Calibrated zero-download BPE/subword pre-flight token estimate (LOOM-COST-004).
     pub fn estimate_prompt_tokens(&self) -> u64 {
-        let mut chars: usize = 0;
+        let mut tokens: u64 = 0;
         for m in &self.messages {
-            chars += match &m.content {
-                Value::String(s) => s.len(),
+            // ~4 tokens per chat message role/envelope overhead
+            tokens += 4;
+            tokens += match &m.content {
+                Value::String(s) => crate::tokenizer::estimate_bpe_tokens(s),
                 Value::Null => 0,
-                v => v.to_string().len(),
+                v => crate::tokenizer::estimate_bpe_tokens(&v.to_string()),
             };
             if let Some(tc) = &m.tool_calls {
-                chars += tc.to_string().len();
+                tokens += crate::tokenizer::estimate_bpe_tokens(&tc.to_string());
             }
             if !m.extra.is_empty() {
-                chars += Value::Object(m.extra.clone()).to_string().len();
+                tokens += crate::tokenizer::estimate_bpe_tokens(
+                    &Value::Object(m.extra.clone()).to_string(),
+                );
             }
         }
         if let Some(tools) = self.extra.get("tools") {
-            chars += tools.to_string().len();
+            tokens += crate::tokenizer::estimate_bpe_tokens(&tools.to_string());
         }
-        ((chars / 4).max(8)) as u64
+        tokens.max(8)
     }
 }
 

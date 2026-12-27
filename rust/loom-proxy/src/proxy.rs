@@ -1,3 +1,4 @@
+use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -20,6 +21,7 @@ use crate::auth::{
     default_cors_origins, parse_secret_or_sha256, AuthConfig, KeyRole, TenantContext,
     VirtualKeyRecord,
 };
+use crate::billing::{BillingEvent, BillingSink};
 use crate::cache::{
     CacheControlDirectives, CacheHitSource, CacheLookupResult, CoalescedOutcome, PrefixCache,
     SingleFlightGroup, SingleFlightSlot,
@@ -29,6 +31,7 @@ use crate::circuit_breaker::{CircuitBreakerRegistry, RetryBudget};
 use crate::config::{DegradedSecurityMode, ProviderKind, ProxyConfig, RoutingPolicy};
 use crate::cost::{BudgetAction, CostLedgerEntry, TenantBudgetLedger, UsageBreakdown};
 use crate::edge_guard::screen_messages;
+use crate::egress::{redact_egress_text, screen_tool_outputs, StreamEgressRedactor};
 use crate::engine_probe::spawn_engine_probe_loop;
 use crate::metrics::LoomMetrics;
 use crate::providers::{
@@ -89,19 +92,23 @@ impl Drop for ActiveTaskGuard {
 }
 
 pub struct ProxyState {
-    pub policy: RoutingPolicy,
+    pub policy: ArcSwap<RoutingPolicy>,
+    pub policy_path: String,
+    pub allow_private_upstreams: bool,
     pub cache: PrefixCache,
     pub singleflight: SingleFlightGroup,
     pub router_client: RouterClient,
-    pub providers: Arc<ProviderRegistry>,
+    pub providers: ArcSwap<ProviderRegistry>,
     pub circuit_breakers: Arc<CircuitBreakerRegistry>,
     pub retry_budget: Arc<RetryBudget>,
     pub cancel_registry: Arc<CancellationRegistry>,
     pub rate_limiter: Arc<TenantRateLimiter>,
     pub budget_ledger: Arc<TenantBudgetLedger>,
+    pub billing_sink: BillingSink,
     pub metrics: Arc<LoomMetrics>,
     pub allow_test_hooks: bool,
     pub embedded_router: bool,
+    pub egress_redaction_enabled: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
@@ -113,6 +120,34 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
+    pub fn current_policy(&self) -> Arc<RoutingPolicy> {
+        self.policy.load_full()
+    }
+
+    pub fn current_providers(&self) -> Arc<ProviderRegistry> {
+        self.providers.load_full()
+    }
+
+    /// Atomically reloads routing policy and provider registry from YAML string with zero downtime
+    /// (LOOM-RUST-011). Invalid YAML or schema errors leave active policy untouched.
+    pub fn reload_policy_from_yaml(&self, yaml: &str) -> Result<String, String> {
+        let new_policy = RoutingPolicy::from_yaml_str(yaml)
+            .map_err(|e| format!("policy validation failed: {e}"))?;
+        let new_providers =
+            ProviderRegistry::from_policy(&new_policy, self.allow_private_upstreams);
+        let ver = new_policy.version.clone();
+        self.policy.store(Arc::new(new_policy));
+        self.providers.store(Arc::new(new_providers));
+        self.metrics.config_reloads_total.inc();
+        Ok(ver)
+    }
+
+    pub fn reload_policy_from_disk(&self) -> Result<String, String> {
+        let raw = std::fs::read_to_string(&self.policy_path)
+            .map_err(|e| format!("failed reading {}: {e}", self.policy_path))?;
+        self.reload_policy_from_yaml(&raw)
+    }
+
     pub async fn from_config(cfg: ProxyConfig) -> Arc<Self> {
         // Dedicated isolated control-plane HTTP pool so upstream saturation never starves loom_brain (LOOM-RUST-014).
         let brain_http = reqwest::Client::builder()
@@ -178,20 +213,26 @@ impl ProxyState {
                 .set(0.0);
         }
 
+        let billing_sink = BillingSink::new(cfg.billing_jsonl_path, 200);
+
         Arc::new(Self {
-            policy: cfg.policy,
+            policy: ArcSwap::from_pointee(cfg.policy),
+            policy_path: cfg.policy_path,
+            allow_private_upstreams: cfg.allow_private_upstreams,
             cache,
             singleflight: SingleFlightGroup::new(),
             router_client,
-            providers,
+            providers: ArcSwap::from(providers),
             circuit_breakers,
             retry_budget,
             cancel_registry: Arc::new(CancellationRegistry::new()),
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
+            billing_sink,
             metrics,
             allow_test_hooks: cfg.allow_test_hooks,
             embedded_router: cfg.embedded_router,
+            egress_redaction_enabled: cfg.egress_redaction_enabled,
             auth: cfg.auth,
             cors_allowed_origins: cfg.cors_allowed_origins,
             max_body_bytes: cfg.max_body_bytes,
@@ -284,19 +325,23 @@ impl ProxyState {
                 .set(0.0);
         }
         Arc::new(Self {
-            policy,
+            policy: ArcSwap::from_pointee(policy),
+            policy_path: "configs/routing_policy.yaml".to_string(),
+            allow_private_upstreams: true,
             cache,
             singleflight: SingleFlightGroup::new(),
             router_client,
-            providers,
+            providers: ArcSwap::from(providers),
             circuit_breakers,
             retry_budget,
             cancel_registry: Arc::new(CancellationRegistry::new()),
             rate_limiter: Arc::new(TenantRateLimiter::new()),
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
+            billing_sink: BillingSink::in_memory_only(200),
             metrics,
             allow_test_hooks,
             embedded_router: false,
+            egress_redaction_enabled: false,
             auth,
             cors_allowed_origins: default_cors_origins(),
             max_body_bytes,
@@ -336,6 +381,22 @@ impl Drop for InflightGuard {
     }
 }
 
+/// Extracts or mints a W3C `traceparent` header (`00-<32hex>-<16hex>-01`) for distributed tracing (LOOM-INFRA-002).
+fn extract_or_mint_traceparent(headers: &HeaderMap) -> String {
+    if let Some(tp) = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if tp.len() >= 55 && tp.starts_with("00-") {
+            return tp.to_string();
+        }
+    }
+    let trace_id = Uuid::new_v4().simple().to_string();
+    let span_id = &Uuid::new_v4().simple().to_string()[..16];
+    format!("00-{trace_id}-{span_id}-01")
+}
+
 struct LoomHeaders<'a> {
     cache_status: &'a str,
     tier: &'a str,
@@ -350,9 +411,19 @@ struct LoomHeaders<'a> {
 }
 
 fn attach_loom_headers(headers: &mut HeaderMap, h: LoomHeaders<'_>) {
+    attach_loom_headers_with_privacy(headers, h, false, None, None, None);
+}
+
+fn attach_loom_headers_with_privacy(
+    headers: &mut HeaderMap,
+    h: LoomHeaders<'_>,
+    hide_cache_headers: bool,
+    traceparent: Option<&str>,
+    confidence: Option<f64>,
+    escalation_reason: Option<&str>,
+) {
     let mut pairs = vec![
         ("x-request-id", h.request_id.to_string()),
-        ("x-loom-cache", h.cache_status.to_string()),
         ("x-loom-tier", h.tier.to_string()),
         ("x-loom-decision-source", h.decision_source.to_string()),
         ("x-loom-latency-ms", format!("{:.3}", h.latency_ms)),
@@ -368,8 +439,22 @@ fn attach_loom_headers(headers: &mut HeaderMap, h: LoomHeaders<'_>) {
         ("x-loom-net-saved-usd", format!("{:.6}", h.cost_saved_usd)),
         ("x-loom-cost-status", h.cost_status.to_string()),
     ];
+    if !hide_cache_headers {
+        pairs.push(("x-loom-cache", h.cache_status.to_string()));
+    }
     if let Some(ba) = h.budget_action {
         pairs.push(("x-loom-budget-action", ba.to_string()));
+    }
+    if let Some(tp) = traceparent {
+        pairs.push(("traceparent", tp.to_string()));
+    }
+    if let Some(conf) = confidence {
+        pairs.push(("x-loom-decision-confidence", format!("{conf:.4}")));
+    }
+    if let Some(reason) = escalation_reason {
+        if !reason.is_empty() {
+            pairs.push(("x-loom-escalation-reason", reason.to_string()));
+        }
     }
     for (k, v) in pairs {
         if let (Ok(name), Ok(val)) = (
@@ -528,13 +613,14 @@ pub async fn list_models(State(state): State<Arc<ProxyState>>, headers: HeaderMa
         "loom_virtual_alias": true
     })];
 
-    let mut tier_names: Vec<&String> = state.policy.tiers.keys().collect();
+    let policy = state.current_policy();
+    let mut tier_names: Vec<&String> = policy.tiers.keys().collect();
     tier_names.sort();
     for tier_name in tier_names {
         if !tenant.allows_tier(tier_name) {
             continue;
         }
-        if let Some(tcfg) = state.policy.tiers.get(tier_name) {
+        if let Some(tcfg) = policy.tiers.get(tier_name) {
             data.push(json!({
                 "id": tcfg.model_id,
                 "object": "model",
@@ -607,6 +693,8 @@ pub async fn embeddings(
         }
     };
 
+    let policy = state.current_policy();
+    let providers = state.current_providers();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"loom:v2:emb|");
     hasher.update(tenant.cache_namespace.as_bytes());
@@ -619,7 +707,7 @@ pub async fn embeddings(
     );
     let bypass = is_truthy_header(&headers, "x-loom-cache-bypass");
 
-    if !bypass && state.policy.cache.enabled {
+    if !bypass && policy.cache.enabled {
         if let Ok(Some(cached)) = state.cache.get_full(&cache_key).await {
             state.metrics.cache_hits_total.inc();
             let mut resp = Response::builder()
@@ -640,11 +728,10 @@ pub async fn embeddings(
     }
 
     // Forward to first configured tier's /v1/embeddings base
-    let target_tier = state
-        .policy
+    let target_tier = policy
         .tiers
         .get("local_small")
-        .or_else(|| state.policy.tiers.values().next());
+        .or_else(|| policy.tiers.values().next());
     let Some(tcfg) = target_tier else {
         return openai_error_response(
             StatusCode::BAD_GATEWAY,
@@ -657,8 +744,7 @@ pub async fn embeddings(
     let emb_url = tcfg
         .upstream_url
         .replace("/v1/chat/completions", "/v1/embeddings");
-    let prov = state
-        .providers
+    let prov = providers
         .get_provider(tcfg.provider.as_deref().unwrap_or("default"))
         .unwrap();
     let mut rb = prov
@@ -673,7 +759,7 @@ pub async fn embeddings(
         Ok(up) => {
             let status = up.status();
             let bytes = up.bytes().await.unwrap_or_default();
-            if status.is_success() && !bypass && state.policy.cache.enabled {
+            if status.is_success() && !bypass && policy.cache.enabled {
                 if let Ok(s) = std::str::from_utf8(&bytes) {
                     let emb_prefix = format!("loom:v2:{}:emb:prefix", tenant.cache_namespace);
                     let keys = crate::cache::CacheKeys {
@@ -760,11 +846,12 @@ pub async fn responses(
         }
     };
 
-    let target_tier = state
-        .policy
+    let policy = state.current_policy();
+    let providers = state.current_providers();
+    let target_tier = policy
         .tiers
-        .get(&state.policy.baseline_tier)
-        .or_else(|| state.policy.tiers.values().next());
+        .get(&policy.baseline_tier)
+        .or_else(|| policy.tiers.values().next());
     let Some(tcfg) = target_tier else {
         return openai_error_response(
             StatusCode::BAD_GATEWAY,
@@ -777,8 +864,7 @@ pub async fn responses(
     let resp_url = tcfg
         .upstream_url
         .replace("/v1/chat/completions", "/v1/responses");
-    let prov = state
-        .providers
+    let prov = providers
         .get_provider(tcfg.provider.as_deref().unwrap_or("default"))
         .unwrap();
     let mut rb = prov
@@ -907,6 +993,292 @@ pub async fn admin_audit_log(State(state): State<Arc<ProxyState>>, headers: Head
     (StatusCode::OK, Json(json!({"events": events}))).into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub struct ReloadPolicyRequest {
+    pub yaml: Option<String>,
+}
+
+/// `POST /admin/reload` atomically swaps routing policy & provider registry via ArcSwap (LOOM-RUST-011).
+pub async fn admin_reload_policy(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        return *resp;
+    }
+    let req: ReloadPolicyRequest = if body.is_empty() {
+        ReloadPolicyRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Invalid reload payload: {e}"),
+                    "invalid_request_error",
+                    "invalid_json",
+                    "admin-reload",
+                );
+            }
+        }
+    };
+    let res = match req.yaml {
+        Some(ref y) => state.reload_policy_from_yaml(y),
+        None => state.reload_policy_from_disk(),
+    };
+    match res {
+        Ok(version) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "reloaded",
+                "version": version,
+                "reload_count": state.metrics.config_reloads_total.get(),
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"status": "rejected", "error": err})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /admin/policy` returns the active redacted routing policy for the Operations Console (LOOM-UI-002).
+pub async fn admin_policy(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Metrics) {
+        return *resp;
+    }
+    let policy = state.current_policy();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "version": policy.version,
+            "baseline_tier": policy.baseline_tier,
+            "cascade": policy.cascade,
+            "cache": policy.cache,
+            "circuit_breaker": policy.circuit_breaker,
+            "timeouts": policy.timeouts,
+            "retry": policy.retry,
+            "tiers": policy.tiers,
+            "providers": policy.providers.iter().map(|(k, v)| (k.clone(), json!({
+                "kind": v.kind,
+                "base_url": v.base_url,
+                "has_api_key": v.api_key_env.is_some() || v.api_key_file.is_some(),
+                "pool_max_idle_per_host": v.pool_max_idle_per_host
+            }))).collect::<serde_json::Map<String, Value>>(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PolicyValidateRequest {
+    pub yaml: String,
+}
+
+/// `POST /admin/policy/validate` validates YAML routing policies without mutating live traffic (LOOM-UI-004).
+pub async fn admin_policy_validate(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<PolicyValidateRequest>,
+) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Metrics) {
+        return *resp;
+    }
+    match RoutingPolicy::from_yaml_str(&req.yaml) {
+        Ok(p) => (
+            StatusCode::OK,
+            Json(json!({
+                "valid": true,
+                "version": p.version,
+                "tier_count": p.tiers.len(),
+                "provider_count": p.providers.len(),
+                "errors": []
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::OK,
+            Json(json!({
+                "valid": false,
+                "errors": [e.to_string()]
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /admin/providers/health` exposes live endpoint pool EWMA TTFT, GPU saturation, and circuit states (LOOM-UI-002, LOOM-UI-004).
+pub async fn admin_providers_health(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Metrics) {
+        return *resp;
+    }
+    let policy = state.current_policy();
+    let providers = state.current_providers();
+    let breakers = state.circuit_breakers.snapshot();
+    let mut pools = Vec::new();
+    let mut tier_names: Vec<&String> = policy.tiers.keys().collect();
+    tier_names.sort();
+    for tier in tier_names {
+        let eps = providers.endpoints_for_tier(tier);
+        let cb_state = match breakers.get(tier).copied() {
+            Some(crate::circuit_breaker::CircuitStateLabel::Open) => "open",
+            Some(crate::circuit_breaker::CircuitStateLabel::HalfOpen) => "half_open",
+            _ => "closed",
+        };
+        for ep in eps {
+            pools.push(json!({
+                "tier": tier,
+                "url": ep.url,
+                "provider": ep.provider_name,
+                "region": ep.region,
+                "circuit_state": cb_state,
+                "ewma_ttft_ms": (ep.ewma_ttft_ms() * 100.0).round() / 100.0,
+                "inflight": ep.inflight_count(),
+                "cooled_down": ep.is_cooled_down(),
+                "gpu_kv_cache_usage": ep.gpu_kv_cache_usage_ratio(),
+                "gpu_waiting_requests": ep.gpu_waiting_requests(),
+                "gpu_saturated": ep.is_gpu_saturated(),
+                "discovered_models": ep.discovered_models(),
+            }));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "redis_connected": state.cache.ping().await,
+            "l1_weighted_bytes": state.cache.l1_weighted_size(),
+            "cache_hits_total": state.metrics.cache_hits_total.get(),
+            "l1_cache_hits_total": state.metrics.l1_cache_hits_total.get(),
+            "cache_misses_total": state.metrics.cache_misses_total.get(),
+            "prefix_cache_hits_total": state.metrics.prefix_cache_hits_total.get(),
+            "singleflight_coalesced_total": state.metrics.singleflight_coalesced_total.get(),
+            "kv_affinity_hits_total": state.metrics.kv_affinity_hits_total.get(),
+            "actual_spend_usd_total": state.metrics.actual_spend_usd_total.get(),
+            "net_cost_saved_usd_total": state.metrics.net_cost_saved_usd_total.get(),
+            "decision_plane_cost_usd_total": state.metrics.decision_plane_cost_usd_total.get(),
+            "retry_wasted_usd_total": state.metrics.retry_wasted_usd_total.get(),
+            "endpoints": pools,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /admin/traces` returns recent structured request traces & billing events (LOOM-UI-002).
+pub async fn admin_traces(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Metrics) {
+        return *resp;
+    }
+    let traces = state.billing_sink.recent(100);
+    (StatusCode::OK, Json(json!({"traces": traces}))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CachePurgeRequest {
+    pub tenant_id: String,
+}
+
+/// `POST /admin/cache/purge` performs O(1) instant logical invalidation of a tenant's cache namespace (LOOM-CACHE-010).
+pub async fn admin_cache_purge(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<CachePurgeRequest>,
+) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        return *resp;
+    }
+    let new_epoch = state.cache.purge_tenant_epoch(&req.tenant_id).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "purged",
+            "tenant_id": req.tenant_id,
+            "new_epoch": new_epoch,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /admin/decide/explain` dry-run routing explanation with projected cost across all tiers and zero upstream LLM spend (LOOM-UI-005).
+pub async fn admin_decide_explain(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    if let Err(resp) = state
+        .auth
+        .authenticate_headers(&headers, KeyRole::Inference)
+    {
+        return *resp;
+    }
+    let policy = state.current_policy();
+    let prompt_tokens = req.estimate_prompt_tokens();
+    let est_output = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256) as u64;
+    let edge = screen_messages(
+        &req.messages,
+        policy.cascade.injection_probability_threshold,
+    );
+    let embedded =
+        crate::fast_router::decide_embedded(&req, policy.cascade.injection_probability_threshold);
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let brain_decision = if state.embedded_router {
+        embedded.clone()
+    } else {
+        state
+            .router_client
+            .decide(
+                &req,
+                "dry-run-explain",
+                None,
+                false,
+                Duration::from_millis(policy.cascade.brain_timeout_ms),
+                &cancel_token,
+            )
+            .await
+            .unwrap_or_else(|_| embedded.clone())
+    };
+    let mut tier_projections = Vec::new();
+    let mut tier_names: Vec<&String> = policy.tiers.keys().collect();
+    tier_names.sort();
+    for tname in tier_names {
+        if let Some(tcfg) = policy.tiers.get(tname) {
+            tier_projections.push(json!({
+                "tier": tname,
+                "model_id": tcfg.model_id,
+                "projected_usd": (tcfg.compute_cost_usd(prompt_tokens, est_output) * 1_000_000.0).round() / 1_000_000.0,
+                "context_window": tcfg.context_window,
+            }));
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "dry_run": true,
+            "estimated_prompt_tokens": prompt_tokens,
+            "estimated_completion_tokens": est_output,
+            "edge_guard": {
+                "suspicious": edge.suspicious,
+                "probability": edge.probability,
+                "signal": edge.matched_signal,
+            },
+            "selected_tier": brain_decision.tier,
+            "decision_source": brain_decision.decision_source,
+            "confidence": brain_decision.confidence,
+            "blocked": brain_decision.blocked,
+            "escalation_reason": brain_decision.escalation_reason,
+            "embedded_stage1_tier": embedded.tier,
+            "embedded_stage1_confidence": embedded.confidence,
+            "tier_projections": tier_projections,
+        })),
+    )
+        .into_response()
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
@@ -936,17 +1308,28 @@ pub async fn chat_completions(
         .get("x-loom-session-id")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let traceparent = extract_or_mint_traceparent(&headers);
 
     let span = tracing::info_span!(
         "chat_completions",
         request_id = %request_id,
+        trace_id = %traceparent,
         tenant_id = %tenant.tenant_id,
-        session_id = session_id.as_deref().unwrap_or("")
+        session_id = session_id.as_deref().unwrap_or(""),
+        gen_ai.system = "loom"
     );
 
-    chat_completions_inner(state, headers, body, request_id, tenant, session_id)
-        .instrument(span)
-        .await
+    chat_completions_inner(
+        state,
+        headers,
+        body,
+        request_id,
+        traceparent,
+        tenant,
+        session_id,
+    )
+    .instrument(span)
+    .await
 }
 
 async fn chat_completions_inner(
@@ -954,12 +1337,18 @@ async fn chat_completions_inner(
     headers: HeaderMap,
     body: Body,
     request_id: String,
+    traceparent: String,
     tenant: TenantContext,
     session_id: Option<String>,
 ) -> Response {
     let total_start = Instant::now();
+    // Atomic snapshot for consistent zero-downtime hot reload (LOOM-RUST-011)
+    let policy = state.current_policy();
+    let providers = state.current_providers();
+    let hide_cache_headers =
+        policy.cache.hide_cache_headers_for_unprivileged && tenant.role != KeyRole::Admin;
     let total_deadline =
-        total_start + Duration::from_millis(state.policy.timeouts.total_request_timeout_ms);
+        total_start + Duration::from_millis(policy.timeouts.total_request_timeout_ms);
 
     // 0b. Overload shedding / global admission control (LOOM-RUST-008)
     let concurrency_permit = match Arc::clone(&state.concurrency_limiter).try_acquire_owned() {
@@ -1008,7 +1397,7 @@ async fn chat_completions_inner(
         }
     };
 
-    let req: ChatCompletionRequest = match serde_json::from_slice(&raw_body) {
+    let mut req: ChatCompletionRequest = match serde_json::from_slice(&raw_body) {
         Ok(r) => r,
         Err(e) => {
             return openai_error_response(
@@ -1020,6 +1409,18 @@ async fn chat_completions_inner(
             );
         }
     };
+
+    // Indirect prompt-injection boundary defense on role="tool" outputs (LOOM-SEC-011)
+    let (tool_injection_flagged, _tool_inj_prob) = screen_tool_outputs(
+        &req.messages,
+        policy.cascade.injection_probability_threshold,
+    );
+    if tool_injection_flagged {
+        state.metrics.indirect_tool_injections_total.inc();
+        // Quarantine tool calling on follow-up turns when retrieved tool output attempts override
+        req.extra.remove("tools");
+        req.extra.remove("tool_choice");
+    }
 
     let prompt_est = req.estimate_prompt_tokens();
 
@@ -1088,25 +1489,25 @@ async fn chat_completions_inner(
     }
     let cancel_token = cancel_guard.token();
 
-    let bypass_hdr_name = state.policy.cache.bypass_header.to_ascii_lowercase();
+    let bypass_hdr_name = policy.cache.bypass_header.to_ascii_lowercase();
     let caller_bypass = is_truthy_header(&headers, &bypass_hdr_name);
     let cache_ctrl = CacheControlDirectives::parse(
         headers
             .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
     );
-    let allow_stochastic = state.policy.cache.cache_stochastic
-        || is_truthy_header(&headers, "x-loom-cache-stochastic");
+    let allow_stochastic =
+        policy.cache.cache_stochastic || is_truthy_header(&headers, "x-loom-cache-stochastic");
     let stochastic_bypass = req.is_explicitly_stochastic() && !allow_stochastic;
 
     let force_low_confidence =
         state.allow_test_hooks && is_truthy_header(&headers, "x-loom-test-force-low-confidence");
 
     // 1. Sub-ms edge prompt-injection pre-screen BEFORE cache lookup (LOOM-SEC-001)
-    let edge_res = if state.policy.cascade.block_on_prompt_injection {
+    let edge_res = if policy.cascade.block_on_prompt_injection {
         screen_messages(
             &req.messages,
-            state.policy.cascade.injection_probability_threshold,
+            policy.cascade.injection_probability_threshold,
         )
     } else {
         crate::edge_guard::EdgeGuardResult {
@@ -1118,8 +1519,8 @@ async fn chat_completions_inner(
 
     let cache_keys = state.cache.keys_v2(
         &tenant.cache_namespace,
-        &state.policy.version,
-        &state.policy.cache.safety_policy_epoch,
+        &policy.version,
+        &policy.cache.safety_policy_epoch,
         &req,
     );
 
@@ -1136,7 +1537,7 @@ async fn chat_completions_inner(
     let mut sticky_endpoint_url: Option<String> = None;
     let mut sf_leader = None;
 
-    let mut cache_status: &'static str = if cache_read_bypass || !state.policy.cache.enabled {
+    let mut cache_status: &'static str = if cache_read_bypass || !policy.cache.enabled {
         "BYPASS"
     } else {
         match state.cache.lookup_full_or_prefix(&cache_keys).await {
@@ -1151,8 +1552,8 @@ async fn chat_completions_inner(
                     ..UsageBreakdown::default()
                 };
                 let ledger = CostLedgerEntry::compute(
-                    state.policy.tiers.get(&payload.tier),
-                    state.policy.tiers.get(&state.policy.baseline_tier),
+                    policy.tiers.get(&payload.tier),
+                    policy.tiers.get(&policy.baseline_tier),
                     &usage,
                     true,
                     "cache",
@@ -1200,7 +1601,7 @@ async fn chat_completions_inner(
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                 };
 
-                attach_loom_headers(
+                attach_loom_headers_with_privacy(
                     resp.headers_mut(),
                     LoomHeaders {
                         cache_status: "HIT",
@@ -1214,14 +1615,49 @@ async fn chat_completions_inner(
                         request_id: &request_id,
                         budget_action: None,
                     },
+                    hide_cache_headers,
+                    Some(&traceparent),
+                    Some(1.0),
+                    None,
                 );
-                resp.headers_mut().insert(
-                    HeaderName::from_static("x-loom-cache-layer"),
-                    HeaderValue::from_static(match source {
-                        CacheHitSource::L1 => "L1",
-                        CacheHitSource::L2 => "L2",
-                    }),
-                );
+                if !hide_cache_headers {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-loom-cache-layer"),
+                        HeaderValue::from_static(match source {
+                            CacheHitSource::L1 => "L1",
+                            CacheHitSource::L2 => "L2",
+                        }),
+                    );
+                }
+                state.billing_sink.emit(BillingEvent {
+                    timestamp_unix_ms: BillingEvent::now_unix_ms(),
+                    request_id: request_id.clone(),
+                    trace_id: Some(traceparent.clone()),
+                    tenant_id: tenant.tenant_id.clone(),
+                    tier: payload.tier.clone(),
+                    model: policy
+                        .tiers
+                        .get(&payload.tier)
+                        .map(|t| t.model_id.clone())
+                        .unwrap_or_else(|| req.model.clone()),
+                    provider: "cache".to_string(),
+                    decision_source: "cache".to_string(),
+                    decision_confidence: 1.0,
+                    escalation_reason: None,
+                    cache_status: "HIT".to_string(),
+                    status_code: 200,
+                    prompt_tokens: payload.prompt_tokens,
+                    cached_read_tokens: payload.prompt_tokens,
+                    cached_write_tokens: 0,
+                    completion_tokens: payload.completion_tokens,
+                    reasoning_tokens: 0,
+                    actual_upstream_usd: 0.0,
+                    decision_plane_usd: 0.0,
+                    retry_wasted_usd: 0.0,
+                    net_saved_usd: ledger.net_counterfactual_saved_usd,
+                    latency_ms: overhead_ms,
+                    failover_hops: 0,
+                });
                 return resp;
             }
             Ok(CacheLookupResult::PrefixHit {
@@ -1246,7 +1682,7 @@ async fn chat_completions_inner(
     };
 
     // 2b. Single-Flight Request Coalescing on cold-cache miss (LOOM-CACHE-004)
-    if !cache_read_bypass && !cache_write_bypass && state.policy.cache.enabled {
+    if !cache_read_bypass && !cache_write_bypass && policy.cache.enabled {
         match state
             .singleflight
             .try_join_or_lead(cache_keys.full_key.clone())
@@ -1282,8 +1718,8 @@ async fn chat_completions_inner(
                         ..UsageBreakdown::default()
                     };
                     let ledger = CostLedgerEntry::compute(
-                        state.policy.tiers.get(&payload.tier),
-                        state.policy.tiers.get(&state.policy.baseline_tier),
+                        policy.tiers.get(&payload.tier),
+                        policy.tiers.get(&policy.baseline_tier),
                         &usage,
                         true,
                         "singleflight",
@@ -1330,7 +1766,7 @@ async fn chat_completions_inner(
                             .body(Body::from(body))
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
                     };
-                    attach_loom_headers(
+                    attach_loom_headers_with_privacy(
                         resp.headers_mut(),
                         LoomHeaders {
                             cache_status: "COALESCED",
@@ -1344,7 +1780,40 @@ async fn chat_completions_inner(
                             request_id: &request_id,
                             budget_action: None,
                         },
+                        hide_cache_headers,
+                        Some(&traceparent),
+                        Some(1.0),
+                        None,
                     );
+                    state.billing_sink.emit(BillingEvent {
+                        timestamp_unix_ms: BillingEvent::now_unix_ms(),
+                        request_id: request_id.clone(),
+                        trace_id: Some(traceparent.clone()),
+                        tenant_id: tenant.tenant_id.clone(),
+                        tier: payload.tier.clone(),
+                        model: policy
+                            .tiers
+                            .get(&payload.tier)
+                            .map(|t| t.model_id.clone())
+                            .unwrap_or_else(|| req.model.clone()),
+                        provider: "singleflight".to_string(),
+                        decision_source: "singleflight".to_string(),
+                        decision_confidence: 1.0,
+                        escalation_reason: None,
+                        cache_status: "COALESCED".to_string(),
+                        status_code: 200,
+                        prompt_tokens: payload.prompt_tokens,
+                        cached_read_tokens: payload.prompt_tokens,
+                        cached_write_tokens: 0,
+                        completion_tokens: payload.completion_tokens,
+                        reasoning_tokens: 0,
+                        actual_upstream_usd: 0.0,
+                        decision_plane_usd: 0.0,
+                        retry_wasted_usd: 0.0,
+                        net_saved_usd: ledger.net_counterfactual_saved_usd,
+                        latency_ms: overhead_ms,
+                        failover_hops: 0,
+                    });
                     return resp;
                 }
                 // Leader failed/cancelled: cleanly fall through and execute independently
@@ -1356,10 +1825,7 @@ async fn chat_completions_inner(
     let decide_start = Instant::now();
     let remaining_for_decide = total_deadline.saturating_duration_since(Instant::now());
     let mut decision = if state.embedded_router {
-        crate::fast_router::decide_embedded(
-            &req,
-            state.policy.cascade.injection_probability_threshold,
-        )
+        crate::fast_router::decide_embedded(&req, policy.cascade.injection_probability_threshold)
     } else {
         match state
             .router_client
@@ -1414,7 +1880,7 @@ async fn chat_completions_inner(
     let mut budget_action_hdr: Option<&'static str> = None;
     if budget_state == BudgetAction::SoftLimitDowngrade
         && decision.tier == "frontier_reasoning"
-        && state.policy.tiers.contains_key("local_medium")
+        && policy.tiers.contains_key("local_medium")
     {
         decision.tier = "local_medium".to_string();
         budget_action_hdr = Some("downgraded");
@@ -1428,7 +1894,7 @@ async fn chat_completions_inner(
     let is_safe_default = decision.decision_source == "safe_default";
     if is_safe_default {
         cache_status = "BYPASS";
-        match state.policy.cascade.degraded_security_mode {
+        match policy.cascade.degraded_security_mode {
             DegradedSecurityMode::StrictRegulated => {
                 let overhead_ms = total_start.elapsed().as_secs_f64() * 1000.0;
                 state.metrics.proxy_overhead_ms.observe(overhead_ms);
@@ -1503,7 +1969,7 @@ async fn chat_completions_inner(
         }
     }
 
-    if decision.blocked && state.policy.cascade.block_on_prompt_injection {
+    if decision.blocked && policy.cascade.block_on_prompt_injection {
         let overhead_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         state.metrics.proxy_overhead_ms.observe(overhead_ms);
         state
@@ -1547,12 +2013,11 @@ async fn chat_completions_inner(
     let region_hdr = headers.get("x-loom-region").and_then(|v| v.to_str().ok());
     let req_caps = RequiredCapabilities::from_request(&req, min_tier_hdr, region_hdr);
 
-    let candidates: Vec<String> = build_candidate_chain(&state.policy, &decision.tier)
+    let candidates: Vec<String> = build_candidate_chain(&policy, &decision.tier)
         .into_iter()
         .filter(|t| {
             tenant.allows_tier(t)
-                && state
-                    .policy
+                && policy
                     .tiers
                     .get(t)
                     .is_some_and(|cfg| req_caps.tier_satisfies(t, cfg))
@@ -1570,9 +2035,8 @@ async fn chat_completions_inner(
         );
     }
 
-    let should_write_cache = !cache_write_bypass && !is_safe_default && state.policy.cache.enabled;
-    let inject_prompt_cache =
-        prefix_hit || prompt_est >= state.policy.cache.prompt_cache_min_tokens;
+    let should_write_cache = !cache_write_bypass && !is_safe_default && policy.cache.enabled;
+    let inject_prompt_cache = prefix_hit || prompt_est >= policy.cache.prompt_cache_min_tokens;
     let gemini_cached_handle = headers
         .get("x-loom-gemini-cached-content")
         .and_then(|v| v.to_str().ok())
@@ -1630,12 +2094,12 @@ async fn chat_completions_inner(
             continue;
         };
 
-        let Some(tier_cfg) = state.policy.tiers.get(&tier) else {
+        let Some(tier_cfg) = policy.tiers.get(&tier) else {
             permit.disarm();
             continue;
         };
 
-        let Some((endpoint, used_affinity)) = state.providers.select_endpoint_with_affinity(
+        let Some((endpoint, used_affinity)) = providers.select_endpoint_with_affinity(
             &tier,
             req_caps.preferred_region.as_deref(),
             Some(cache_keys.affinity_hash),
@@ -1657,7 +2121,7 @@ async fn chat_completions_inner(
             continue;
         }
 
-        let Some(provider) = state.providers.get_provider(&endpoint.provider_name) else {
+        let Some(provider) = providers.get_provider(&endpoint.provider_name) else {
             permit.disarm();
             failed_hops.push((tier, "missing_provider".to_string()));
             continue;
@@ -1679,7 +2143,7 @@ async fn chat_completions_inner(
         let hop_ttft = Duration::from_millis(
             tier_cfg
                 .ttft_timeout_ms
-                .unwrap_or(state.policy.timeouts.ttft_timeout_ms),
+                .unwrap_or(policy.timeouts.ttft_timeout_ms),
         )
         .min(remaining_budget);
 
@@ -1950,7 +2414,7 @@ async fn chat_completions_inner(
 
         if req.stream {
             let mut byte_stream = upstream_resp.bytes_stream();
-            let mut validator = SseStreamValidator::new(state.policy.cache.max_entry_bytes);
+            let mut validator = SseStreamValidator::new(policy.cache.max_entry_bytes);
             let mut initial_chunks: Vec<Bytes> = Vec::new();
             let mut stream_eof_before_spawn = false;
             let mut early_fail_reason: Option<&'static str> = None;
@@ -1958,7 +2422,7 @@ async fn chat_completions_inner(
             let peek_timeout = Duration::from_millis(
                 tier_cfg
                     .ttft_timeout_ms
-                    .unwrap_or(state.policy.timeouts.ttft_timeout_ms),
+                    .unwrap_or(policy.timeouts.ttft_timeout_ms),
             )
             .min(total_deadline.saturating_duration_since(Instant::now()));
 
@@ -2073,30 +2537,37 @@ async fn chat_completions_inner(
             let cache_clone = state.cache.clone();
             let keys_clone = cache_keys.clone();
             let tier_clone = tier.clone();
+            let model_clone = tier_cfg.model_id.clone();
+            let provider_name_clone = endpoint.provider_name.clone();
             let endpoint_url_clone = endpoint.url.clone();
-            let base_tier_ttl = state
-                .policy
+            let base_tier_ttl = policy
                 .cache
                 .tier_ttls
                 .get(&tier)
                 .copied()
-                .unwrap_or(state.policy.cache.ttl_seconds);
+                .unwrap_or(policy.cache.ttl_seconds);
             let effective_ttl = match cache_ctrl.max_age {
                 Some(ma) => base_tier_ttl.min(ma.max(1)),
                 None => base_tier_ttl,
             };
             let sf_leader_stream = sf_leader.take();
-            let policy_clone = state.policy.clone();
+            let policy_clone = Arc::clone(&policy);
             let metrics_clone = Arc::clone(&state.metrics);
             let cb_clone = Arc::clone(&state.circuit_breakers);
             let budget_clone = Arc::clone(&state.budget_ledger);
+            let billing_clone = state.billing_sink.clone();
+            let egress_redact = state.egress_redaction_enabled;
+            let req_id_clone = request_id.clone();
+            let traceparent_clone = traceparent.clone();
             let tenant_id_clone = tenant.tenant_id.clone();
             let decision_src_clone = decision.decision_source.clone();
+            let decision_conf = decision.confidence;
+            let decision_esc_reason = decision.escalation_reason.clone();
+            let cache_status_owned = cache_status.to_string();
             let token_for_stream = cancel_token.clone();
-            let stream_idle_timeout =
-                Duration::from_millis(state.policy.timeouts.stream_idle_timeout_ms);
+            let stream_idle_timeout = Duration::from_millis(policy.timeouts.stream_idle_timeout_ms);
             let client_write_timeout =
-                Duration::from_millis(state.policy.timeouts.client_write_timeout_ms);
+                Duration::from_millis(policy.timeouts.client_write_timeout_ms);
             let stream_span = tracing::Span::current();
 
             tokio::spawn(
@@ -2106,9 +2577,25 @@ async fn chat_completions_inner(
                     let _tier_permit = tier_sem_permit;
                     let mut sf_leader_task = sf_leader_stream;
                     let mut completed_cleanly = true;
+                    let mut egress_redactor = if egress_redact {
+                        Some(StreamEgressRedactor::new())
+                    } else {
+                        None
+                    };
 
                     for bytes in initial_chunks {
-                        match tokio::time::timeout(client_write_timeout, tx.send(Ok(bytes))).await {
+                        let out_bytes = if let Some(ref mut red) = egress_redactor {
+                            let cleaned = red.push(&bytes);
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            Bytes::from(cleaned)
+                        } else {
+                            bytes
+                        };
+                        match tokio::time::timeout(client_write_timeout, tx.send(Ok(out_bytes)))
+                            .await
+                        {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => {
                                 completed_cleanly = false;
@@ -2157,7 +2644,16 @@ async fn chat_completions_inner(
                                                     .set(st.as_metric_value());
                                                 completed_cleanly = false;
                                             }
-                                            match tokio::time::timeout(client_write_timeout, tx.send(Ok(bytes))).await {
+                                            let out_bytes = if let Some(ref mut red) = egress_redactor {
+                                                let cleaned = red.push(&bytes);
+                                                if cleaned.is_empty() {
+                                                    continue;
+                                                }
+                                                Bytes::from(cleaned)
+                                            } else {
+                                                bytes
+                                            };
+                                            match tokio::time::timeout(client_write_timeout, tx.send(Ok(out_bytes))).await {
                                                 Ok(Ok(())) => {}
                                                 Ok(Err(_)) => {
                                                     completed_cleanly = false;
@@ -2220,6 +2716,22 @@ async fn chat_completions_inner(
                         }
                     }
 
+                    if let Some(ref mut red) = egress_redactor {
+                        let tail = red.finish();
+                        if !tail.is_empty() && completed_cleanly {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                tx.send(Ok(Bytes::from(tail))),
+                            )
+                            .await;
+                        }
+                        if red.total_redactions > 0 {
+                            metrics_clone
+                                .egress_redactions_total
+                                .inc_by(red.total_redactions as u64);
+                        }
+                    }
+
                     let (actual_prompt, actual_completion) = validator.usage_or_estimate(prompt_est);
                     if completed_cleanly
                         && (actual_completion > 0 || validator.is_complete_and_cacheable())
@@ -2259,17 +2771,51 @@ async fn chat_completions_inner(
                         metrics_clone
                             .cost_saved_usd_total
                             .inc_by(ledger.net_counterfactual_saved_usd);
+                        billing_clone.emit(BillingEvent {
+                            timestamp_unix_ms: BillingEvent::now_unix_ms(),
+                            request_id: req_id_clone,
+                            trace_id: Some(traceparent_clone),
+                            tenant_id: tenant_id_clone,
+                            tier: tier_clone.clone(),
+                            model: model_clone,
+                            provider: provider_name_clone,
+                            decision_source: decision_src_clone,
+                            decision_confidence: decision_conf,
+                            escalation_reason: decision_esc_reason,
+                            cache_status: cache_status_owned,
+                            status_code: 200,
+                            prompt_tokens: actual_prompt,
+                            cached_read_tokens: 0,
+                            cached_write_tokens: 0,
+                            completion_tokens: actual_completion,
+                            reasoning_tokens: 0,
+                            actual_upstream_usd: ledger.actual_upstream_usd,
+                            decision_plane_usd: ledger.decision_plane_usd,
+                            retry_wasted_usd: ledger.retry_wasted_usd,
+                            net_saved_usd: ledger.net_counterfactual_saved_usd,
+                            latency_ms: overhead_ms,
+                            failover_hops: 0,
+                        });
                     }
 
                     if completed_cleanly
                         && should_write_cache
                         && validator.is_complete_and_cacheable()
                     {
+                        let frames: Vec<String> = if egress_redact {
+                            validator
+                                .into_frames()
+                                .into_iter()
+                                .map(|f| redact_egress_text(&f).0)
+                                .collect()
+                        } else {
+                            validator.into_frames()
+                        };
                         let payload = CachedPayload {
                             tier: tier_clone,
                             is_stream: true,
                             json_body: None,
-                            sse_chunks: Some(validator.into_frames()),
+                            sse_chunks: Some(frames),
                             prompt_tokens: actual_prompt,
                             completion_tokens: actual_completion,
                         };
@@ -2301,7 +2847,7 @@ async fn chat_completions_inner(
                 .body(Body::from_stream(ReceiverStream::new(rx)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
-            attach_loom_headers(
+            attach_loom_headers_with_privacy(
                 resp.headers_mut(),
                 LoomHeaders {
                     cache_status,
@@ -2315,7 +2861,17 @@ async fn chat_completions_inner(
                     request_id: &request_id,
                     budget_action: budget_action_hdr,
                 },
+                hide_cache_headers,
+                Some(&traceparent),
+                Some(decision.confidence),
+                decision.escalation_reason.as_deref(),
             );
+            if tool_injection_flagged {
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-loom-tool-quarantine"),
+                    HeaderValue::from_static("active"),
+                );
+            }
             return resp;
         } else {
             let body_budget = total_deadline.saturating_duration_since(Instant::now());
@@ -2366,7 +2922,7 @@ async fn chat_completions_inner(
                         .circuit_breaker_state
                         .with_label_values(&[&tier])
                         .set(st.as_metric_value());
-                    if state.policy.retry.retry_on_body_read_error {
+                    if policy.retry.retry_on_body_read_error {
                         failed_hops.push((tier, "body_read_error".to_string()));
                         continue;
                     } else {
@@ -2427,7 +2983,7 @@ async fn chat_completions_inner(
             upstream_total_ms += up_start.elapsed().as_secs_f64() * 1000.0;
 
             // Translate Anthropic or Gemini native JSON responses into standard OpenAI JSON (LOOM-PROVIDER-002)
-            let body_bytes: Bytes = match provider.kind {
+            let translated_bytes: Bytes = match provider.kind {
                 ProviderKind::Anthropic => {
                     if let Ok(val) = serde_json::from_slice::<Value>(&raw_resp_bytes) {
                         let oai = translate_anthropic_response_to_openai(&val, &tier_cfg.model_id);
@@ -2447,6 +3003,23 @@ async fn chat_completions_inner(
                 ProviderKind::Mock | ProviderKind::OpenAICompat => raw_resp_bytes,
             };
 
+            // Optional egress PII/secret redaction BEFORE caching & returning (LOOM-SEC-011)
+            let body_bytes: Bytes = if state.egress_redaction_enabled {
+                if let Ok(body_str) = std::str::from_utf8(&translated_bytes) {
+                    let (redacted, count) = crate::egress::redact_egress_text(body_str);
+                    if count > 0 {
+                        state.metrics.egress_redactions_total.inc_by(count as u64);
+                        Bytes::from(redacted)
+                    } else {
+                        translated_bytes
+                    }
+                } else {
+                    translated_bytes
+                }
+            } else {
+                translated_bytes
+            };
+
             let st = permit.record_success();
             state
                 .metrics
@@ -2454,13 +3027,14 @@ async fn chat_completions_inner(
                 .with_label_values(&[&tier])
                 .set(st.as_metric_value());
 
+            let failover_hops_count = failed_hops.len();
             flush_failover_hops(&state.metrics, &mut failed_hops, &tier);
 
             // 5-component CostLedger & per-tenant budget attribution (LOOM-COST-002, LOOM-COST-003)
             let usage = UsageBreakdown::from_openai_json(&body_bytes, prompt_est);
             let ledger = CostLedgerEntry::compute(
                 Some(tier_cfg),
-                state.policy.tiers.get(&state.policy.baseline_tier),
+                policy.tiers.get(&policy.baseline_tier),
                 &usage,
                 false,
                 &decision.decision_source,
@@ -2492,7 +3066,7 @@ async fn chat_completions_inner(
                 .cost_saved_usd_total
                 .inc_by(ledger.net_counterfactual_saved_usd);
 
-            if should_write_cache && body_bytes.len() <= state.policy.cache.max_entry_bytes {
+            if should_write_cache && body_bytes.len() <= policy.cache.max_entry_bytes {
                 if let Ok(body_str) = std::str::from_utf8(&body_bytes) {
                     let payload = CachedPayload {
                         tier: tier.clone(),
@@ -2505,13 +3079,12 @@ async fn chat_completions_inner(
                     if let Some(leader) = sf_leader.take() {
                         leader.publish_success(Arc::new(payload.clone()));
                     }
-                    let base_tier_ttl = state
-                        .policy
+                    let base_tier_ttl = policy
                         .cache
                         .tier_ttls
                         .get(&tier)
                         .copied()
-                        .unwrap_or(state.policy.cache.ttl_seconds);
+                        .unwrap_or(policy.cache.ttl_seconds);
                     let effective_ttl = match cache_ctrl.max_age {
                         Some(ma) => base_tier_ttl.min(ma.max(1)),
                         None => base_tier_ttl,
@@ -2546,13 +3119,39 @@ async fn chat_completions_inner(
                 ])
                 .inc();
 
+            state.billing_sink.emit(BillingEvent {
+                timestamp_unix_ms: BillingEvent::now_unix_ms(),
+                request_id: request_id.clone(),
+                trace_id: Some(traceparent.clone()),
+                tenant_id: tenant.tenant_id.clone(),
+                tier: tier.clone(),
+                model: tier_cfg.model_id.clone(),
+                provider: endpoint.provider_name.clone(),
+                decision_source: decision.decision_source.clone(),
+                decision_confidence: decision.confidence,
+                escalation_reason: decision.escalation_reason.clone(),
+                cache_status: cache_status.to_string(),
+                status_code: status.as_u16(),
+                prompt_tokens: usage.prompt_tokens,
+                cached_read_tokens: usage.cached_read_tokens,
+                cached_write_tokens: usage.cached_write_tokens,
+                completion_tokens: usage.completion_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+                actual_upstream_usd: ledger.actual_upstream_usd,
+                decision_plane_usd: ledger.decision_plane_usd,
+                retry_wasted_usd: ledger.retry_wasted_usd,
+                net_saved_usd: ledger.net_counterfactual_saved_usd,
+                latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                failover_hops: failover_hops_count,
+            });
+
             let mut resp = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body_bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
-            attach_loom_headers(
+            attach_loom_headers_with_privacy(
                 resp.headers_mut(),
                 LoomHeaders {
                     cache_status,
@@ -2566,7 +3165,17 @@ async fn chat_completions_inner(
                     request_id: &request_id,
                     budget_action: budget_action_hdr,
                 },
+                hide_cache_headers,
+                Some(&traceparent),
+                Some(decision.confidence),
+                decision.escalation_reason.as_deref(),
             );
+            if tool_injection_flagged {
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-loom-tool-quarantine"),
+                    HeaderValue::from_static("active"),
+                );
+            }
             if rl_decision.limit_rpm > 0 {
                 if let Ok(v) = HeaderValue::from_str(&rl_decision.limit_rpm.to_string()) {
                     resp.headers_mut()

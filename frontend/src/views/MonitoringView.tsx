@@ -5,143 +5,219 @@ import { Card } from "@astryxdesign/core/Card";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { Button } from "@astryxdesign/core/Button";
 import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { TextArea } from "@astryxdesign/core/TextArea";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Table, pixel, proportional } from "@astryxdesign/core/Table";
 import type { TableColumn } from "@astryxdesign/core/Table";
 import { Icon } from "@astryxdesign/core/Icon";
-import { ArrowPathIcon } from "@heroicons/react/24/outline";
+import { ArrowPathIcon, CheckCircleIcon } from "@heroicons/react/24/outline";
 
 import {
+  reloadPolicyYaml,
   switchChaosProfile,
+  validatePolicyYaml,
   type BrainHealth,
   type ParsedPrometheusMetrics,
+  type PolicyValidationResult,
+  type ProviderEndpointHealth,
+  type ProvidersHealthSnapshot,
   type ProxyHealth,
   type UpstreamHealth,
 } from "../api/loomApi";
 
 interface MonitoringViewProps {
+  apiKey: string;
   proxyHealth: ProxyHealth | null;
   brainHealth: BrainHealth | null;
   upstreamHealth: UpstreamHealth | null;
   metrics: ParsedPrometheusMetrics | null;
+  providersHealth: ProvidersHealthSnapshot | null;
   isRefreshing: boolean;
   onRefresh: () => void;
 }
 
-interface ChaosProfileRow extends Record<string, unknown> {
+interface EndpointRow extends Record<string, unknown> {
   id: string;
-  profile: string;
-  localSmallTtft: string;
-  error429: string;
-  error502: string;
-  purpose: string;
+  tier: string;
+  provider: string;
+  url: string;
+  region: string;
+  circuitState: string;
+  ewmaTtftMs: string;
+  inflight: number;
+  gpuKvUsage: string;
 }
 
-const CHAOS_PROFILES: ChaosProfileRow[] = [
-  {
-    id: "normal",
-    profile: "normal",
-    localSmallTtft: "8 ms / 2 ms ITL",
-    error429: "0%",
-    error502: "0%",
-    purpose: "Realistic token streaming latencies across all three tiers",
-  },
-  {
-    id: "load_bench",
-    profile: "load_bench",
-    localSmallTtft: "0 ms / 0 ms ITL",
-    error429: "0%",
-    error502: "0%",
-    purpose: "Zero artificial sleep for multi-million request proxy overhead tests",
-  },
-  {
-    id: "chaos_failover",
-    profile: "chaos_failover",
-    localSmallTtft: "2 ms / 1 ms ITL",
-    error429: "35%",
-    error502: "15%",
-    purpose: "50% primary-tier fault storm verifying zero-drop circuit breaker failover",
-  },
-];
+const SAMPLE_POLICY_YAML = `version: "2.0"
+baseline_tier: frontier_reasoning
+cascade:
+  local_confidence_threshold: 0.85
+  injection_probability_threshold: 0.70
+  brain_timeout_ms: 800
+  safe_default_tier: local_medium
+cache:
+  enabled: true
+  ttl_seconds: 300
+  prefix_depth: 4
+circuit_breaker:
+  failure_threshold: 5
+  recovery_timeout_ms: 15000
+tiers:
+  local_small:
+    model_id: loom-local-small-8b
+    upstream_url: http://127.0.0.1:8081/v1/chat/completions
+    input_cost_per_1m_usd: 0.05
+    output_cost_per_1m_usd: 0.10
+    failover_chain: ["local_medium", "frontier_reasoning"]
+  local_medium:
+    model_id: loom-local-medium-32b
+    upstream_url: http://127.0.0.1:8081/v1/chat/completions
+    input_cost_per_1m_usd: 0.25
+    output_cost_per_1m_usd: 0.60
+    failover_chain: ["frontier_reasoning", "local_small"]
+  frontier_reasoning:
+    model_id: loom-frontier-reasoning
+    upstream_url: http://127.0.0.1:8081/v1/chat/completions
+    input_cost_per_1m_usd: 5.00
+    output_cost_per_1m_usd: 15.00
+    failover_chain: ["local_medium"]
+`;
 
 export function MonitoringView({
+  apiKey,
   proxyHealth,
   brainHealth,
   upstreamHealth,
   metrics,
+  providersHealth,
   isRefreshing,
   onRefresh,
 }: MonitoringViewProps) {
-  const [selectedProfile, setSelectedProfile] = useState<string>(
-    upstreamHealth?.active_profile ?? "normal",
-  );
+  const [pendingProfile, setPendingProfile] = useState<
+    "normal" | "load_bench" | "chaos_failover" | null
+  >(null);
   const [profileStatus, setProfileStatus] = useState<string | null>(null);
+  const [policyYaml, setPolicyYaml] = useState<string>(SAMPLE_POLICY_YAML);
+  const [validationResult, setValidationResult] = useState<PolicyValidationResult | null>(null);
+  const [reloadNotice, setReloadNotice] = useState<string | null>(null);
+  const [isReloadConfirmOpen, setIsReloadConfirmOpen] = useState(false);
 
-  const activeProfile = upstreamHealth?.active_profile ?? selectedProfile;
-  const totalCacheOps = (metrics?.cacheHits ?? 0) + (metrics?.cacheMisses ?? 0);
-  const liveHitRate =
-    totalCacheOps > 0 ? ((metrics!.cacheHits / totalCacheOps) * 100).toFixed(1) : "71.2";
+  const isLive = metrics !== null || providersHealth !== null;
+  const activeProfile = upstreamHealth?.active_profile ?? "normal";
 
-  const handleProfileChange = async (value: string) => {
-    setSelectedProfile(value);
-    const updated = await switchChaosProfile(
-      value as "normal" | "load_bench" | "chaos_failover",
-    );
+  const cacheHits = providersHealth?.cache_hits_total ?? metrics?.cacheHits ?? 0;
+  const cacheMisses = providersHealth?.cache_misses_total ?? metrics?.cacheMisses ?? 0;
+  const totalCacheOps = cacheHits + cacheMisses;
+  const liveHitRate = totalCacheOps > 0 ? `${((cacheHits / totalCacheOps) * 100).toFixed(1)}%` : "—";
+
+  const confirmProfileSwitch = async () => {
+    if (!pendingProfile) return;
+    const updated = await switchChaosProfile(pendingProfile);
     if (updated) {
       setProfileStatus(`Active mock-upstream profile switched to ${updated.active_profile}.`);
       onRefresh();
     } else {
-      setProfileStatus(
-        "mock-upstream is offline on port 8081; start the stack to hot-switch profiles.",
-      );
+      setProfileStatus("Failed to update mock-upstream chaos profile.");
+    }
+    setPendingProfile(null);
+  };
+
+  const handleValidateYaml = async () => {
+    setReloadNotice(null);
+    const res = await validatePolicyYaml(policyYaml, apiKey);
+    if (res) {
+      setValidationResult(res);
+    } else {
+      setReloadNotice("Validation requires loom-proxy (:8080) and Metrics/Admin auth if enabled.");
     }
   };
 
-  const chaosColumns: TableColumn<ChaosProfileRow>[] = [
+  const handleConfirmReload = async () => {
+    setIsReloadConfirmOpen(false);
+    const res = await reloadPolicyYaml(policyYaml, apiKey);
+    if (!res) {
+      setReloadNotice("Hot reload failed: loom-proxy unreachable or unauthorized (Admin key required).");
+      return;
+    }
+    if (res.status === "reloaded") {
+      setReloadNotice(
+        `Atomically hot-reloaded routing policy v${res.version} (total reloads: ${res.reload_count}).`,
+      );
+      onRefresh();
+    } else {
+      setReloadNotice(`Reload rejected (active policy preserved): ${res.error ?? "invalid schema"}`);
+    }
+  };
+
+  const endpointRows: EndpointRow[] = (providersHealth?.endpoints ?? []).map(
+    (ep: ProviderEndpointHealth, idx: number) => ({
+      id: `${ep.tier}-${ep.url}-${idx}`,
+      tier: ep.tier,
+      provider: ep.provider,
+      url: ep.url,
+      region: ep.region ?? "default",
+      circuitState: ep.circuit_state,
+      ewmaTtftMs: `${ep.ewma_ttft_ms.toFixed(1)} ms`,
+      inflight: ep.inflight,
+      gpuKvUsage:
+        ep.gpu_kv_cache_usage !== null
+          ? `${(ep.gpu_kv_cache_usage * 100).toFixed(1)}%${ep.gpu_saturated ? " (SATURATED)" : ""}`
+          : "N/A",
+    }),
+  );
+
+  const endpointColumns: TableColumn<EndpointRow>[] = [
     {
-      key: "profile",
-      header: "Profile",
-      width: pixel(150),
+      key: "tier",
+      header: "Tier",
+      width: pixel(155),
+      renderCell: (r) => <Text type="code">{r.tier}</Text>,
+    },
+    { key: "provider", header: "Provider", width: pixel(115) },
+    { key: "url", header: "Endpoint URL", width: proportional(1) },
+    { key: "region", header: "Region", width: pixel(95) },
+    {
+      key: "ewmaTtftMs",
+      header: "EWMA TTFT",
+      width: pixel(105),
       renderCell: (r) => (
-        <HStack gap={2} vAlign="center">
-          <Text type="code" weight="medium">
-            {r.profile}
-          </Text>
-          {r.profile === activeProfile && <Badge label="Active" variant="success" />}
+        <Text type="supporting" hasTabularNumbers>
+          {r.ewmaTtftMs}
+        </Text>
+      ),
+    },
+    {
+      key: "gpuKvUsage",
+      header: "GPU KV Cache",
+      width: pixel(125),
+      renderCell: (r) => (
+        <Text type="supporting" hasTabularNumbers>
+          {r.gpuKvUsage}
+        </Text>
+      ),
+    },
+    {
+      key: "circuitState",
+      header: "Circuit",
+      width: pixel(110),
+      renderCell: (r) => (
+        <HStack gap={1.5} vAlign="center">
+          <StatusDot
+            variant={
+              r.circuitState === "open"
+                ? "error"
+                : r.circuitState === "half_open"
+                  ? "warning"
+                  : "success"
+            }
+            label={r.circuitState}
+          />
+          <Text type="supporting">{r.circuitState}</Text>
         </HStack>
-      ),
-    },
-    { key: "localSmallTtft", header: "local_small TTFT / ITL", width: pixel(170) },
-    {
-      key: "error429",
-      header: "429 rate",
-      width: pixel(95),
-      renderCell: (r) => (
-        <Text type="supporting" hasTabularNumbers>
-          {r.error429}
-        </Text>
-      ),
-    },
-    {
-      key: "error502",
-      header: "502 rate",
-      width: pixel(95),
-      renderCell: (r) => (
-        <Text type="supporting" hasTabularNumbers>
-          {r.error502}
-        </Text>
-      ),
-    },
-    {
-      key: "purpose",
-      header: "Workload intent",
-      width: proportional(1),
-      renderCell: (r) => (
-        <Text type="supporting" color="secondary">
-          {r.purpose}
-        </Text>
       ),
     },
   ];
@@ -151,17 +227,17 @@ export function MonitoringView({
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={1}>
           <Text type="supporting" color="secondary">
-            Live telemetry &amp; deterministic chaos control
+            Live telemetry, provider health, cache analytics &amp; hot reload
           </Text>
           <Heading level={2} accessibilityLevel={1}>
-            Monitoring &amp; Chaos
+            Monitoring &amp; Governance
           </Heading>
           <Text type="supporting" color="secondary">
-            Scrapes loom-proxy /metrics and controls mock-upstream profiles via POST /admin/profile.
+            Real-time /metrics, /admin/providers/health, 5-component Cost Ledger, and zero-downtime YAML policy validation &amp; reload.
           </Text>
         </VStack>
         <Button
-          label={isRefreshing ? "Scraping..." : "Scrape /metrics"}
+          label={isRefreshing ? "Scraping..." : "Refresh telemetry"}
           variant="secondary"
           size="md"
           icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -170,173 +246,318 @@ export function MonitoringView({
         />
       </HStack>
 
-      {/* Live Prometheus Counter Row */}
+      {!isLive && (
+        <Banner
+          status="warning"
+          title="Live telemetry unavailable"
+          description="loom-proxy (:8080) is offline or requires a Metrics/Admin Bearer API key in the sidebar. No synthetic fallback metrics are displayed."
+        />
+      )}
+
+      {/* Strict Live Telemetry Cards (ZERO silent static fallbacks: LOOM-UI-001) */}
       <Grid columns={{ minWidth: 200, max: 4, repeat: "fit" }} gap={4}>
         <Card padding={4}>
           <VStack gap={1.5}>
-            <Text type="supporting" color="secondary">
-              Total requests
-            </Text>
+            <HStack hAlign="between" vAlign="center">
+              <Text type="supporting" color="secondary">
+                Total requests
+              </Text>
+              <Badge label={metrics ? "LIVE" : "OFFLINE"} variant={metrics ? "success" : "neutral"} />
+            </HStack>
             <Heading level={2} accessibilityLevel={3}>
-              {metrics ? metrics.requestsTotal.toLocaleString() : "10,000"}
+              {metrics ? metrics.requestsTotal.toLocaleString() : "—"}
             </Heading>
-            <Text type="supporting" color="secondary">
-              {metrics ? "Live loom_requests_total" : "Zipf reference snapshot"}
+            <Text type="supporting" color="secondary" hasTabularNumbers>
+              {metrics ? `In-flight: ${metrics.inflight} · 499 cancelled: ${metrics.staleCancelled}` : "Connect proxy for live count"}
             </Text>
           </VStack>
         </Card>
 
         <Card padding={4}>
           <VStack gap={1.5}>
-            <Text type="supporting" color="secondary">
-              Cache hit ratio
-            </Text>
+            <HStack hAlign="between" vAlign="center">
+              <Text type="supporting" color="secondary">
+                Cache analytics (L1 / L2 / Prefix)
+              </Text>
+              <Badge label={isLive ? "LIVE" : "OFFLINE"} variant={isLive ? "success" : "neutral"} />
+            </HStack>
             <Heading level={2} accessibilityLevel={3}>
-              {liveHitRate}%
+              {isLive ? liveHitRate : "—"}
+            </Heading>
+            <Text type="supporting" color="secondary" hasTabularNumbers>
+              {isLive
+                ? `L1: ${providersHealth?.l1_cache_hits_total ?? metrics?.l1CacheHits ?? 0} · Prefix: ${providersHealth?.prefix_cache_hits_total ?? metrics?.prefixCacheHits ?? 0} · Coalesced: ${providersHealth?.singleflight_coalesced_total ?? metrics?.singleflightCoalesced ?? 0}`
+                : "Connect proxy for cache telemetry"}
+            </Text>
+          </VStack>
+        </Card>
+
+        <Card padding={4}>
+          <VStack gap={1.5}>
+            <HStack hAlign="between" vAlign="center">
+              <Text type="supporting" color="secondary">
+                Measured actual spend
+              </Text>
+              <Badge label={isLive ? "LIVE" : "OFFLINE"} variant={isLive ? "success" : "neutral"} />
+            </HStack>
+            <Heading level={2} accessibilityLevel={3}>
+              {isLive
+                ? `$${(providersHealth?.actual_spend_usd_total ?? metrics?.actualSpendUsd ?? 0).toFixed(4)}`
+                : "—"}
+            </Heading>
+            <Text type="supporting" color="secondary" hasTabularNumbers>
+              {isLive
+                ? `Decision: $${(providersHealth?.decision_plane_cost_usd_total ?? metrics?.decisionCostUsd ?? 0).toFixed(4)} · Retry waste: $${(providersHealth?.retry_wasted_usd_total ?? metrics?.retryWasteUsd ?? 0).toFixed(4)}`
+                : "5-component Cost Ledger"}
+            </Text>
+          </VStack>
+        </Card>
+
+        <Card padding={4}>
+          <VStack gap={1.5}>
+            <HStack hAlign="between" vAlign="center">
+              <Text type="supporting" color="secondary">
+                Net savings &amp; failovers
+              </Text>
+              <Badge label={isLive ? "LIVE" : "OFFLINE"} variant={isLive ? "success" : "neutral"} />
+            </HStack>
+            <Heading level={2} accessibilityLevel={3}>
+              {isLive
+                ? `$${(providersHealth?.net_cost_saved_usd_total ?? metrics?.costSavedUsd ?? 0).toFixed(4)}`
+                : "—"}
             </Heading>
             <Text type="supporting" color="secondary" hasTabularNumbers>
               {metrics
-                ? `${metrics.cacheHits} hits / ${metrics.cacheMisses} misses`
-                : "7,116 hits / 2,884 misses"}
-            </Text>
-          </VStack>
-        </Card>
-
-        <Card padding={4}>
-          <VStack gap={1.5}>
-            <Text type="supporting" color="secondary">
-              Automatic failovers
-            </Text>
-            <Heading level={2} accessibilityLevel={3}>
-              {metrics ? metrics.failoversTotal.toLocaleString() : "35,073"}
-            </Heading>
-            <Text type="supporting" color="secondary">
-              loom_failover_total counter
-            </Text>
-          </VStack>
-        </Card>
-
-        <Card padding={4}>
-          <VStack gap={1.5}>
-            <Text type="supporting" color="secondary">
-              Cost saved (USD)
-            </Text>
-            <Heading level={2} accessibilityLevel={3}>
-              ${metrics ? metrics.costSavedUsd.toFixed(4) : "2.4144"}
-            </Heading>
-            <Text type="supporting" color="secondary">
-              loom_cost_saved_usd_total
+                ? `Failovers: ${metrics.failoversTotal} · Redactions: ${metrics.egressRedactions}`
+                : "Counterfactual net savings"}
             </Text>
           </VStack>
         </Card>
       </Grid>
 
-      {/* Service Health + Chaos Switcher */}
+      {/* Provider Pool Health & GPU Saturation Table (LOOM-UI-004) */}
+      <Card padding={5}>
+        <VStack gap={4}>
+          <HStack hAlign="between" vAlign="center">
+            <VStack gap={0.5}>
+              <Heading level={4} accessibilityLevel={2}>
+                Provider pool health, EWMA TTFT &amp; GPU saturation
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Live data from GET /admin/providers/health across configured multi-provider endpoints.
+              </Text>
+            </VStack>
+            <Badge
+              label={providersHealth ? `${endpointRows.length} endpoints` : "OFFLINE"}
+              variant={providersHealth ? "success" : "neutral"}
+            />
+          </HStack>
+          {endpointRows.length > 0 ? (
+            <Table<EndpointRow>
+              data={endpointRows}
+              columns={endpointColumns}
+              idKey="id"
+              density="compact"
+              dividers="rows"
+              hasHover
+            />
+          ) : (
+            <Text type="supporting" color="secondary">
+              No live provider pool snapshot received yet. Start loom-proxy (:8080) and refresh.
+            </Text>
+          )}
+        </VStack>
+      </Card>
+
+      {/* Service Health + Conditional Chaos Control (hidden when mock-upstream unreachable: LOOM-UI-003) */}
       <Grid columns={{ minWidth: 360, max: 2, repeat: "fit" }} gap={4}>
         <Card padding={5}>
           <VStack gap={4}>
             <Heading level={4} accessibilityLevel={2}>
-              Service health &amp; circuit breakers
+              Service health &amp; cache memory
             </Heading>
             <MetadataList columns={2}>
               <MetadataListItem label="loom-proxy (:8080)">
                 <HStack gap={1.5} vAlign="center">
-                  <StatusDot
-                    variant={proxyHealth ? "success" : "neutral"}
-                    label="loom-proxy"
-                  />
+                  <StatusDot variant={proxyHealth ? "success" : "neutral"} label="loom-proxy" />
                   <Text type="body">{proxyHealth ? "Healthy" : "Offline"}</Text>
                 </HStack>
               </MetadataListItem>
               <MetadataListItem label="loom_brain (:8000)">
                 <HStack gap={1.5} vAlign="center">
                   <StatusDot
-                    variant={brainHealth?.laya_loaded ? "success" : "neutral"}
+                    variant={
+                      brainHealth?.fast_router_ready || brainHealth?.laya_loaded
+                        ? "success"
+                        : "neutral"
+                    }
                     label="loom_brain"
                   />
                   <Text type="body">
                     {brainHealth
-                      ? `Ready (${brainHealth.device})`
+                      ? `${brainHealth.routing_mode ?? "fast_first"} (${brainHealth.device})`
                       : "Offline"}
                   </Text>
                 </HStack>
               </MetadataListItem>
-              <MetadataListItem label="Redis 7 (:6379)">
+              <MetadataListItem label="Redis L2 (:6379)">
                 <HStack gap={1.5} vAlign="center">
                   <StatusDot
-                    variant={proxyHealth?.redis_connected ? "success" : "neutral"}
+                    variant={proxyHealth?.redis_connected ? "success" : "warning"}
                     label="redis"
                   />
                   <Text type="body">
-                    {proxyHealth?.redis_connected ? "Connected" : "Idle"}
+                    {proxyHealth
+                      ? proxyHealth.redis_connected
+                        ? "Connected"
+                        : "L1 Fail-Open"
+                      : "Offline"}
                   </Text>
                 </HStack>
               </MetadataListItem>
-              <MetadataListItem label="Stale cancelled">
+              <MetadataListItem label="L1 TinyLFU bytes">
                 <Text type="body" hasTabularNumbers>
-                  {metrics ? metrics.staleCancelled : 0} requests
+                  {providersHealth
+                    ? `${(providersHealth.l1_weighted_bytes / 1024).toFixed(1)} KB`
+                    : "—"}
                 </Text>
               </MetadataListItem>
-              <MetadataListItem label="Prometheus scrape">
-                <Text type="code">http://127.0.0.1:8080/metrics</Text>
+              <MetadataListItem label="KV Affinity Hits">
+                <Text type="body" hasTabularNumbers>
+                  {providersHealth ? providersHealth.kv_affinity_hits_total : "—"}
+                </Text>
               </MetadataListItem>
-              <MetadataListItem label="Grafana dashboard">
-                <Text type="code">http://127.0.0.1:3000</Text>
+              <MetadataListItem label="Grafana / Prometheus">
+                <Text type="code">:3000 / :9090</Text>
               </MetadataListItem>
             </MetadataList>
           </VStack>
         </Card>
 
-        <Card padding={5}>
-          <VStack gap={4}>
-            <VStack gap={0.5}>
+        {upstreamHealth ? (
+          <Card padding={5}>
+            <VStack gap={4}>
+              <HStack hAlign="between" vAlign="center">
+                <VStack gap={0.5}>
+                  <Heading level={4} accessibilityLevel={2}>
+                    Deterministic chaos simulator (dev/staging)
+                  </Heading>
+                  <Text type="supporting" color="secondary">
+                    mock-upstream detected on :8081. Switching profiles requires explicit confirmation.
+                  </Text>
+                </VStack>
+                <Badge label={activeProfile} variant="warning" />
+              </HStack>
+
+              <SegmentedControl
+                label="Select chaos profile"
+                value={activeProfile}
+                onChange={(v) =>
+                  setPendingProfile(v as "normal" | "load_bench" | "chaos_failover")
+                }
+              >
+                <SegmentedControlItem value="normal" label="normal" />
+                <SegmentedControlItem value="load_bench" label="load_bench" />
+                <SegmentedControlItem value="chaos_failover" label="chaos_failover" />
+              </SegmentedControl>
+
+              {profileStatus && <Banner status="info" title={profileStatus} />}
+            </VStack>
+          </Card>
+        ) : (
+          <Card padding={5}>
+            <VStack gap={3}>
               <Heading level={4} accessibilityLevel={2}>
-                Deterministic chaos profile
+                Production safety guard
               </Heading>
               <Text type="supporting" color="secondary">
-                Switch mock-upstream fault rates live without restarting containers.
+                mock-upstream (:8081) is not attached in this environment; chaos fault-injection controls are automatically hidden.
               </Text>
             </VStack>
-
-            <SegmentedControl
-              label="Active chaos profile"
-              value={activeProfile}
-              onChange={handleProfileChange}
-            >
-              <SegmentedControlItem value="normal" label="normal" />
-              <SegmentedControlItem value="load_bench" label="load_bench" />
-              <SegmentedControlItem value="chaos_failover" label="chaos_failover" />
-            </SegmentedControl>
-
-            {profileStatus && (
-              <Text type="supporting" color="secondary">
-                {profileStatus}
-              </Text>
-            )}
-
-            <Text type="supporting" color="secondary">
-              Configured in configs/chaos_profile.yaml with deterministic PRNG seed 42.
-            </Text>
-          </VStack>
-        </Card>
+          </Card>
+        )}
       </Grid>
 
-      {/* Chaos Profiles Reference Table */}
+      {/* Live Routing Policy YAML Validator & Atomic Hot Reload (LOOM-UI-004) */}
       <Card padding={5}>
         <VStack gap={4}>
-          <Heading level={4} accessibilityLevel={2}>
-            Chaos profiles (configs/chaos_profile.yaml)
-          </Heading>
-          <Table<ChaosProfileRow>
-            data={CHAOS_PROFILES}
-            columns={chaosColumns}
-            idKey="id"
-            density="compact"
-            dividers="rows"
-            hasHover
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <VStack gap={0.5}>
+              <Heading level={4} accessibilityLevel={2}>
+                Routing policy YAML validator &amp; atomic hot reload
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Validate schema invariants via POST /admin/policy/validate and atomically swap live routing via ArcSwap (POST /admin/reload).
+              </Text>
+            </VStack>
+            <HStack gap={2}>
+              <Button
+                label="Validate YAML"
+                variant="secondary"
+                size="sm"
+                icon={<Icon icon={CheckCircleIcon} size="sm" />}
+                onClick={handleValidateYaml}
+              />
+              <Button
+                label="Apply hot reload"
+                variant="primary"
+                size="sm"
+                onClick={() => setIsReloadConfirmOpen(true)}
+              />
+            </HStack>
+          </HStack>
+
+          <TextArea
+            label="routing_policy.yaml"
+            value={policyYaml}
+            onChange={(v) => setPolicyYaml(v)}
+            rows={8}
+            width="100%"
           />
+
+          {validationResult && (
+            <Banner
+              status={validationResult.valid ? "success" : "error"}
+              title={
+                validationResult.valid
+                  ? `Valid policy v${validationResult.version} (${validationResult.tier_count} tiers, ${validationResult.provider_count} providers)`
+                  : "Policy validation failed"
+              }
+              description={
+                validationResult.valid
+                  ? "Ready for zero-downtime ArcSwap reload."
+                  : validationResult.errors.join("; ")
+              }
+            />
+          )}
+
+          {reloadNotice && <Banner status="info" title={reloadNotice} />}
         </VStack>
       </Card>
+
+      {/* Confirmation Dialog for Chaos Profile Switch (LOOM-UI-003) */}
+      <AlertDialog
+        isOpen={pendingProfile !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingProfile(null);
+        }}
+        title={`Switch chaos profile to "${pendingProfile ?? ""}"?`}
+        description="Changing the mock-upstream fault profile immediately alters error rates and artificial latencies for all traffic routed to mock-upstream."
+        actionLabel="Switch profile"
+        actionVariant="destructive"
+        onAction={confirmProfileSwitch}
+      />
+
+      {/* Confirmation Dialog for Live Policy Hot Reload (LOOM-UI-004) */}
+      <AlertDialog
+        isOpen={isReloadConfirmOpen}
+        onOpenChange={setIsReloadConfirmOpen}
+        title="Atomically hot-reload live routing policy?"
+        description="This validates and swaps the active routing_policy.yaml across loom-proxy immediately without restarting active connections."
+        actionLabel="Apply reload"
+        actionVariant="primary"
+        onAction={handleConfirmReload}
+      />
     </VStack>
   );
 }

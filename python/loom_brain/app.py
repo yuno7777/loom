@@ -1,15 +1,18 @@
-"""FastAPI control-plane service for Loom (`loom_brain`) with non-blocking startup preload & shadow telemetry."""
+"""FastAPI control-plane service for Loom (`loom_brain`) with W3C traceparent propagation, OTel GenAI logging, and non-blocking preload."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from loom_brain.cascade import DecisionCascade, load_unified_cascade_config
 from loom_brain.fast_router import FastStage1Router
@@ -22,6 +25,14 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+def _ensure_traceparent(incoming: str | None) -> str:
+    if incoming and incoming.startswith("00-") and len(incoming) >= 55:
+        return incoming
+    trace_id = secrets.token_hex(16)
+    span_id = secrets.token_hex(8)
+    return f"00-{trace_id}-{span_id}-01"
 
 
 def create_app(
@@ -79,6 +90,30 @@ def create_app(
     app.state.gemini_engine = gemini_inst
     app.state.fast_router = fast_router
     app.state.cascade = cascade
+
+    @app.middleware("http")
+    async def otel_traceparent_middleware(request: Request, call_next: Any) -> Response:
+        """Propagates W3C traceparent and emits OpenTelemetry GenAI semantic log attributes (LOOM-INFRA-002)."""
+        traceparent = _ensure_traceparent(request.headers.get("traceparent"))
+        start = time.perf_counter()
+        response: Response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        response.headers["traceparent"] = traceparent
+        if os.getenv("LOOM_LOG_FORMAT", "text").strip().lower() == "json":
+            logger.info(
+                json.dumps(
+                    {
+                        "service.name": "loom-brain",
+                        "traceparent": traceparent,
+                        "http.route": request.url.path,
+                        "http.status_code": response.status_code,
+                        "gen_ai.system": "loom_router",
+                        "loom.routing_mode": app.state.cascade.routing_mode,
+                        "duration_ms": round(elapsed_ms, 3),
+                    }
+                )
+            )
+        return response
 
     @app.post("/v1/decide", response_model=DecideResponse)
     async def decide(req: DecideRequest) -> DecideResponse:
