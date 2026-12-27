@@ -376,6 +376,58 @@ impl TierConfig {
     }
 }
 
+fn default_mcp_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_speculative_draft_tier() -> String {
+    "local_small".to_string()
+}
+
+fn default_speculative_escalate_tier() -> String {
+    "frontier_reasoning".to_string()
+}
+
+fn default_speculative_min_chars() -> usize {
+    24
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct McpServerConfig {
+    pub url: String,
+    #[serde(default)]
+    pub allowed_tenants: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    #[serde(default = "default_mcp_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SpeculativeCascadePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_speculative_draft_tier")]
+    pub draft_tier: String,
+    #[serde(default = "default_speculative_escalate_tier")]
+    pub escalate_tier: String,
+    #[serde(default = "default_speculative_min_chars")]
+    pub min_draft_chars: usize,
+}
+
+impl Default for SpeculativeCascadePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            draft_tier: default_speculative_draft_tier(),
+            escalate_tier: default_speculative_escalate_tier(),
+            min_draft_chars: default_speculative_min_chars(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoutingPolicy {
     pub version: String,
@@ -388,6 +440,10 @@ pub struct RoutingPolicy {
     pub retry: RetryPolicy,
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
+    #[serde(default)]
+    pub mcp_servers: HashMap<String, McpServerConfig>,
+    #[serde(default)]
+    pub speculative_cascade: SpeculativeCascadePolicy,
     pub tiers: HashMap<String, TierConfig>,
     pub baseline_tier: String,
 }
@@ -599,6 +655,8 @@ impl RoutingPolicy {
             timeouts: TimeoutPolicy::default(),
             retry: RetryPolicy::default(),
             providers: HashMap::new(),
+            mcp_servers: HashMap::new(),
+            speculative_cascade: SpeculativeCascadePolicy::default(),
             tiers,
             baseline_tier: "frontier_reasoning".to_string(),
         }

@@ -292,6 +292,7 @@ pub async fn responses(
     if let Some(ref key) = prov.api_key {
         rb = rb.header("authorization", format!("Bearer {}", key.expose()));
     }
+    let wants_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     match rb.send().await {
         Ok(up) => {
             let status = up.status();
@@ -301,6 +302,48 @@ pub async fn responses(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/json")
                 .to_string();
+            if wants_stream && status.is_success() {
+                if ct.contains("text/event-stream") {
+                    let stream = up.bytes_stream();
+                    return Response::builder()
+                        .status(status)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header(header::CACHE_CONTROL, "no-cache")
+                        .header("x-request-id", request_id)
+                        .body(Body::from_stream(stream))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                // Synthesize canonical OpenAI Responses API SSE events if upstream returned JSON
+                let bytes = up.bytes().await.unwrap_or_default();
+                let resp_json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                let resp_id = resp_json
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("resp_loom");
+                let text = resp_json
+                    .get("output_text")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        resp_json
+                            .pointer("/output/0/content/0/text")
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                let sse_body = format!(
+                    "event: response.created\ndata: {}\n\nevent: response.output_text.delta\ndata: {}\n\nevent: response.output_text.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+                    json!({"type": "response.created", "response": {"id": resp_id, "status": "in_progress"}}),
+                    json!({"type": "response.output_text.delta", "delta": text}),
+                    json!({"type": "response.output_text.done", "text": text}),
+                    json!({"type": "response.completed", "response": resp_json}),
+                );
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("x-request-id", request_id)
+                    .body(Body::from(sse_body))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
             let bytes = up.bytes().await.unwrap_or_default();
             Response::builder()
                 .status(status)

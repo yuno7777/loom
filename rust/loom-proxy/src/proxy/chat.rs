@@ -31,7 +31,7 @@ use crate::providers::{
 use crate::router_client::FeedbackPayload;
 use crate::security::redact_secrets;
 use crate::sigv4::sign_aws_sigv4;
-use crate::sse::SseStreamValidator;
+use crate::sse::{ProviderStreamTranslator, SseStreamValidator};
 use crate::types::{CachedPayload, ChatCompletionRequest};
 
 use super::state::{
@@ -607,10 +607,44 @@ async fn chat_completions_inner(
         }
     }
 
-    // 3. Control Plane 3-tier decision cascade (or optional zero-hop embedded Rust router, LOOM-ML-005)
+    // 3. Control Plane 3-tier decision cascade (or explicit model pin / embedded Rust router)
     let decide_start = Instant::now();
     let remaining_for_decide = total_deadline.saturating_duration_since(Instant::now());
-    let mut decision = if state.embedded_router {
+    let pinned_tier: Option<String> = if !req.model.eq_ignore_ascii_case("auto")
+        && !req.model.eq_ignore_ascii_case("loom-auto")
+    {
+        if policy.tiers.contains_key(&req.model) {
+            Some(req.model.clone())
+        } else {
+            policy
+                .tiers
+                .iter()
+                .find(|(_, cfg)| cfg.model_id == req.model)
+                .map(|(tier_name, _)| tier_name.clone())
+        }
+    } else {
+        None
+    };
+    let mut decision = if let Some(pinned) = pinned_tier {
+        let guard = screen_messages(
+            &req.messages,
+            policy.cascade.injection_probability_threshold,
+        );
+        crate::types::BrainDecideResponse {
+            tier: pinned,
+            decision_source: "explicit_model_pin".to_string(),
+            confidence: 1.0,
+            blocked: guard.suspicious && policy.cascade.block_on_prompt_injection,
+            injection_probability: guard.probability,
+            latency_ms: decide_start.elapsed().as_secs_f64() * 1000.0,
+            escalated: false,
+            escalation_reason: if guard.suspicious {
+                Some("edge_guard_blocked".to_string())
+            } else {
+                None
+            },
+        }
+    } else if state.embedded_router {
         crate::fast_router::decide_embedded(&req, policy.cascade.injection_probability_threshold)
     } else {
         match state
@@ -934,20 +968,28 @@ async fn chat_completions_inner(
         .min(remaining_budget);
 
         // Build provider-adapted HTTP request using isolated provider pool + native prompt caching
-        // (LOOM-PROVIDER-002, LOOM-RUST-014, LOOM-CACHE-006)
+        // + native streaming endpoints (LOOM-PROVIDER-002, LOOM-RUST-014, LOOM-CACHE-006, LOOM-V4-004)
+        let target_url = if req.stream {
+            ProviderStreamTranslator::streaming_url(provider.kind, &endpoint.url)
+        } else {
+            endpoint.url.clone()
+        };
         let mut req_builder = match provider.kind {
             ProviderKind::Anthropic => {
                 if inject_prompt_cache {
                     state.metrics.provider_prompt_cache_injected_total.inc();
                 }
-                let anth_payload = translate_request_to_anthropic_with_cache(
+                let mut anth_payload = translate_request_to_anthropic_with_cache(
                     &req,
                     &tier_cfg.model_id,
                     inject_prompt_cache,
                 );
+                if req.stream {
+                    anth_payload["stream"] = Value::Bool(true);
+                }
                 let mut rb = provider
                     .http
-                    .post(&endpoint.url)
+                    .post(&target_url)
                     .header("anthropic-version", "2023-06-01")
                     .header("x-request-id", &request_id)
                     .json(&anth_payload);
@@ -964,7 +1006,7 @@ async fn chat_completions_inner(
                     translate_request_to_gemini_with_cache(&req, gemini_cached_handle.as_deref());
                 let mut rb = provider
                     .http
-                    .post(&endpoint.url)
+                    .post(&target_url)
                     .header("x-request-id", &request_id)
                     .json(&gem_payload);
                 if let Some(ref key) = provider.api_key {
@@ -975,7 +1017,7 @@ async fn chat_completions_inner(
             ProviderKind::OpenAICompat => {
                 let mut rb = provider
                     .http
-                    .post(&endpoint.url)
+                    .post(&target_url)
                     .header("x-request-id", &request_id);
                 if inject_prompt_cache {
                     state.metrics.provider_prompt_cache_injected_total.inc();
@@ -998,7 +1040,7 @@ async fn chat_completions_inner(
                 let upstream_view = req.as_upstream_view(&tier_cfg.model_id);
                 let mut rb = provider
                     .http
-                    .post(&endpoint.url)
+                    .post(&target_url)
                     .header("x-request-id", &request_id)
                     .json(&upstream_view);
                 if let Some(ref key) = provider.api_key {
@@ -1011,13 +1053,13 @@ async fn chat_completions_inner(
                 let body_bytes = serde_json::to_vec(&bedrock_payload).unwrap_or_default();
                 let mut rb = provider
                     .http
-                    .post(&endpoint.url)
+                    .post(&target_url)
                     .header("content-type", "application/json")
                     .header("x-request-id", &request_id);
                 if let (Some(ref ak), Some(ref sk)) =
                     (&provider.aws_access_key, &provider.aws_secret_key)
                 {
-                    let parsed = reqwest::Url::parse(&endpoint.url).ok();
+                    let parsed = reqwest::Url::parse(&target_url).ok();
                     let host = parsed
                         .as_ref()
                         .and_then(|u| u.host_str())
@@ -1056,7 +1098,7 @@ async fn chat_completions_inner(
                     translate_request_to_gemini_with_cache(&req, gemini_cached_handle.as_deref());
                 let mut rb = provider
                     .http
-                    .post(&endpoint.url)
+                    .post(&target_url)
                     .header("x-request-id", &request_id)
                     .json(&gem_payload);
                 if let Some(ref key) = provider.api_key {
@@ -1392,6 +1434,11 @@ async fn chat_completions_inner(
 
         if req.stream {
             let mut byte_stream = upstream_resp.bytes_stream();
+            let mut translator = ProviderStreamTranslator::new(
+                provider.kind,
+                tier_cfg.model_id.clone(),
+                format!("chatcmpl-{}", &request_id[..request_id.len().min(12)]),
+            );
             let mut validator = SseStreamValidator::new(policy.cache.max_entry_bytes);
             let mut initial_chunks: Vec<Bytes> = Vec::new();
             let mut stream_eof_before_spawn = false;
@@ -1442,19 +1489,28 @@ async fn chat_completions_inner(
                 };
 
                 match next_res {
-                    Ok(Some(Ok(bytes))) => {
-                        validator.push_chunk(&bytes);
-                        if validator.saw_error() {
-                            early_fail_reason = Some("sse_early_error");
+                    Ok(Some(Ok(raw_bytes))) => {
+                        for bytes in translator.push_raw(&raw_bytes) {
+                            validator.push_chunk(&bytes);
+                            if validator.saw_error() {
+                                early_fail_reason = Some("sse_early_error");
+                                break;
+                            }
+                            initial_chunks.push(bytes);
+                        }
+                        if early_fail_reason.is_some() {
                             break;
                         }
-                        initial_chunks.push(bytes);
                     }
                     Ok(Some(Err(_))) => {
                         early_fail_reason = Some("sse_early_transport_error");
                         break;
                     }
                     Ok(None) => {
+                        for bytes in translator.finish() {
+                            validator.push_chunk(&bytes);
+                            initial_chunks.push(bytes);
+                        }
                         validator.finish();
                         stream_eof_before_spawn = true;
                         if validator.saw_error() || !validator.saw_valid_event() {
@@ -1620,37 +1676,45 @@ async fn chat_completions_inner(
                                 }
                                 maybe_chunk = tokio::time::timeout(step_timeout, byte_stream.next()) => {
                                     match maybe_chunk {
-                                        Ok(Some(Ok(bytes))) => {
-                                            validator.push_chunk(&bytes);
-                                            if validator.saw_error() {
-                                                metrics_clone.stream_errors_total.inc();
-                                                let st = cb_clone.record_failure(&tier_clone);
-                                                metrics_clone
-                                                    .circuit_breaker_state
-                                                    .with_label_values(&[&tier_clone])
-                                                    .set(st.as_metric_value());
-                                                completed_cleanly = false;
+                                        Ok(Some(Ok(raw_bytes))) => {
+                                            let mut send_failed = false;
+                                            for bytes in translator.push_raw(&raw_bytes) {
+                                                validator.push_chunk(&bytes);
+                                                if validator.saw_error() {
+                                                    metrics_clone.stream_errors_total.inc();
+                                                    let st = cb_clone.record_failure(&tier_clone);
+                                                    metrics_clone
+                                                        .circuit_breaker_state
+                                                        .with_label_values(&[&tier_clone])
+                                                        .set(st.as_metric_value());
+                                                    completed_cleanly = false;
+                                                }
+                                                let out_bytes = if let Some(ref mut red) = egress_redactor {
+                                                    let cleaned = red.push(&bytes);
+                                                    if cleaned.is_empty() {
+                                                        continue;
+                                                    }
+                                                    Bytes::from(cleaned)
+                                                } else {
+                                                    bytes
+                                                };
+                                                match tokio::time::timeout(client_write_timeout, tx.send(Ok(out_bytes))).await {
+                                                    Ok(Ok(())) => {}
+                                                    Ok(Err(_)) => {
+                                                        completed_cleanly = false;
+                                                        send_failed = true;
+                                                        break;
+                                                    }
+                                                    Err(_) => {
+                                                        metrics_clone.slow_consumer_aborts_total.inc();
+                                                        completed_cleanly = false;
+                                                        send_failed = true;
+                                                        break;
+                                                    }
+                                                }
                                             }
-                                            let out_bytes = if let Some(ref mut red) = egress_redactor {
-                                                let cleaned = red.push(&bytes);
-                                                if cleaned.is_empty() {
-                                                    continue;
-                                                }
-                                                Bytes::from(cleaned)
-                                            } else {
-                                                bytes
-                                            };
-                                            match tokio::time::timeout(client_write_timeout, tx.send(Ok(out_bytes))).await {
-                                                Ok(Ok(())) => {}
-                                                Ok(Err(_)) => {
-                                                    completed_cleanly = false;
-                                                    break;
-                                                }
-                                                Err(_) => {
-                                                    metrics_clone.slow_consumer_aborts_total.inc();
-                                                    completed_cleanly = false;
-                                                    break;
-                                                }
+                                            if send_failed {
+                                                break;
                                             }
                                         }
                                         Ok(Some(Err(e))) => {
@@ -1680,6 +1744,23 @@ async fn chat_completions_inner(
                                             break;
                                         }
                                         Ok(None) => {
+                                            for bytes in translator.finish() {
+                                                validator.push_chunk(&bytes);
+                                                let out_bytes = if let Some(ref mut red) = egress_redactor {
+                                                    let cleaned = red.push(&bytes);
+                                                    if cleaned.is_empty() {
+                                                        continue;
+                                                    }
+                                                    Bytes::from(cleaned)
+                                                } else {
+                                                    bytes
+                                                };
+                                                let _ = tokio::time::timeout(
+                                                    client_write_timeout,
+                                                    tx.send(Ok(out_bytes)),
+                                                )
+                                                .await;
+                                            }
                                             validator.finish();
                                             break;
                                         }

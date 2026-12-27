@@ -10,6 +10,7 @@ pub mod edge_guard;
 pub mod egress;
 pub mod engine_probe;
 pub mod fast_router;
+pub mod mcp;
 pub mod metrics;
 pub mod providers;
 pub mod proxy;
@@ -26,6 +27,7 @@ use axum::Router;
 use std::sync::Arc;
 
 use crate::auth::build_cors_layer;
+use crate::mcp::{mcp_tools_call, mcp_tools_list};
 use crate::proxy::{
     admin_audit_log, admin_cache_purge, admin_decide_explain, admin_policy, admin_policy_validate,
     admin_providers_health, admin_reload_policy, admin_research_stats, admin_revoke_key,
@@ -40,6 +42,8 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/responses", post(responses))
+        .route("/v1/mcp/tools/list", post(mcp_tools_list))
+        .route("/v1/mcp/tools/call", post(mcp_tools_call))
         .route("/admin/keys/revoke", post(admin_revoke_key))
         .route("/admin/keys/rotate", post(admin_rotate_key))
         .route("/admin/audit", get(admin_audit_log))
