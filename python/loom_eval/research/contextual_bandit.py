@@ -7,72 +7,24 @@ incorporating real-time Digital-Twin endpoint health features (EWMA TTFT, satura
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from loom_brain.online_controllers import (
+    DigitalTwinArmState,
+    LinUCBRouter,
+    extract_bandit_context,
+)
 from loom_eval.benchmarks import TIERS, load_ood_benchmark
 from loom_eval.runner import cost_per_request_usd
 
-
-@dataclass
-class DigitalTwinArmState:
-    tier: str
-    ewma_ttft_ms: float
-    saturation_ratio: float
-    base_cost_per_req: float
-
-
-class LinUCBRouter:
-    """Disjoint Ridge-Regression LinUCB contextual bandit over Loom inference tiers."""
-
-    def __init__(self, arms: tuple[str, ...] = TIERS, dim: int = 8, alpha: float = 0.65) -> None:
-        self.arms = arms
-        self.dim = dim
-        self.alpha = alpha
-        self.a_mats: dict[str, np.ndarray] = {arm: np.eye(dim, dtype=np.float64) for arm in arms}
-        self.b_vecs: dict[str, np.ndarray] = {arm: np.zeros(dim, dtype=np.float64) for arm in arms}
-
-    def select_arm(self, context: np.ndarray) -> tuple[str, dict[str, float]]:
-        scores: dict[str, float] = {}
-        for arm in self.arms:
-            a_inv = np.linalg.inv(self.a_mats[arm])
-            theta = a_inv @ self.b_vecs[arm]
-            mean = float(theta @ context)
-            ucb = self.alpha * float(np.sqrt(max(0.0, float(context @ a_inv @ context))))
-            scores[arm] = mean + ucb
-        best = max(scores.items(), key=lambda kv: kv[1])[0]
-        return best, scores
-
-    def update(self, arm: str, context: np.ndarray, reward: float) -> None:
-        self.a_mats[arm] += np.outer(context, context)
-        self.b_vecs[arm] += reward * context
-
-
-def extract_bandit_context(prompt: str, twin_states: dict[str, DigitalTwinArmState]) -> np.ndarray:
-    """Extract normalized 8-dim prompt + Digital-Twin operational context vector."""
-    low = prompt.lower()
-    words = low.split()
-    n_words = len(words)
-    has_code = 1.0 if any(k in low for k in ("python", "rust", "sql", "code", "function", "debug", "refactor", "test")) else 0.0
-    has_proof = 1.0 if any(k in low for k in ("prove", "theorem", "byzantine", "distributed", "architecture", "derive", "formal")) else 0.0
-    has_math = 1.0 if any(k in low for k in ("integral", "derivative", "matrix", "probability", "equation", "solve")) else 0.0
-    avg_sat = float(np.mean([st.saturation_ratio for st in twin_states.values()]))
-    max_ttft = float(max(st.ewma_ttft_ms for st in twin_states.values())) / 1000.0
-    return np.array(
-        [
-            1.0,  # bias
-            min(1.0, n_words / 40.0),
-            has_code,
-            has_proof,
-            has_math,
-            min(1.0, len(prompt) / 300.0),
-            avg_sat,
-            min(1.0, max_ttft),
-        ],
-        dtype=np.float64,
-    )
+__all__ = [
+    "DigitalTwinArmState",
+    "LinUCBRouter",
+    "extract_bandit_context",
+    "run_contextual_bandit_experiment",
+]
 
 
 def run_contextual_bandit_experiment(

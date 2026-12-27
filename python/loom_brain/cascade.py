@@ -25,7 +25,20 @@ from loom_brain.heuristics import (
     extract_text_from_messages,
 )
 from loom_brain.laya_engine import LayaEngine
-from loom_brain.schemas import DecideRequest, DecideResponse, TierName
+from loom_brain.online_controllers import (
+    ACIRouterState,
+    LinUCBRouter,
+    default_digital_twin_states,
+    extract_bandit_context,
+)
+from loom_brain.schemas import (
+    DecideRequest,
+    DecideResponse,
+    FeedbackRequest,
+    FeedbackResponse,
+    TierName,
+)
+from loom_brain.semantic_cache import GuardrailedSemanticCache
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +215,18 @@ class UnifiedCascadeConfig:
     shadow_enabled: bool = False
     shadow_sample_rate: float = 0.10
     hysteresis_turns: int = 3
+    # Opt-in M8 online research controllers (disabled by default for zero behavior drift)
+    aci_enabled: bool = False
+    aci_alpha: float = 0.05
+    aci_gamma: float = 0.04
+    bandit_enabled: bool = False
+    bandit_alpha: float = 0.55
+    semantic_cache_enabled: bool = False
+    semantic_cache_threshold: float = 0.90
+
+
+def _env_truthy(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_unified_cascade_config(policy_path: str | None = None) -> UnifiedCascadeConfig:
@@ -245,6 +270,20 @@ def load_unified_cascade_config(policy_path: str | None = None) -> UnifiedCascad
         cfg.shadow_enabled = cfg.shadow_sample_rate > 0.0
     if os.getenv("LOOM_SAFETY_ACTION"):
         cfg.safety_action = os.environ["LOOM_SAFETY_ACTION"].strip().lower()
+    if _env_truthy("LOOM_ENABLE_ACI"):
+        cfg.aci_enabled = True
+    if os.getenv("LOOM_ACI_ALPHA"):
+        cfg.aci_alpha = max(0.005, min(0.40, float(os.environ["LOOM_ACI_ALPHA"])))
+    if os.getenv("LOOM_ACI_GAMMA"):
+        cfg.aci_gamma = max(0.001, min(0.25, float(os.environ["LOOM_ACI_GAMMA"])))
+    if _env_truthy("LOOM_ENABLE_BANDIT"):
+        cfg.bandit_enabled = True
+    if os.getenv("LOOM_BANDIT_ALPHA"):
+        cfg.bandit_alpha = max(0.05, min(3.0, float(os.environ["LOOM_BANDIT_ALPHA"])))
+    if _env_truthy("LOOM_ENABLE_SEMANTIC_CACHE"):
+        cfg.semantic_cache_enabled = True
+    if os.getenv("LOOM_SEMANTIC_CACHE_THRESHOLD"):
+        cfg.semantic_cache_threshold = max(0.50, min(0.99, float(os.environ["LOOM_SEMANTIC_CACHE_THRESHOLD"])))
     return cfg
 
 
@@ -356,6 +395,17 @@ class DecisionCascade:
             hysteresis_turns=self.config.hysteresis_turns
         )
         self.shadow_tracker = ShadowRoutingTracker()
+        self.aci_state = ACIRouterState(
+            alpha_target=self.config.aci_alpha,
+            gamma=self.config.aci_gamma,
+            alpha_t=self.config.aci_alpha,
+        )
+        self.bandit_router = LinUCBRouter(dim=8, alpha=self.config.bandit_alpha)
+        self.bandit_twin_states = default_digital_twin_states()
+        self.semantic_cache = GuardrailedSemanticCache(
+            enabled=self.config.semantic_cache_enabled,
+            similarity_threshold=self.config.semantic_cache_threshold,
+        )
 
         self.local_confidence_threshold = (
             local_confidence_threshold
@@ -413,6 +463,85 @@ class DecisionCascade:
             asyncio.create_task(_run_shadow())
         except RuntimeError:
             pass
+
+    def _record_semantic_cache(self, req: DecideRequest, prompt_text: str, resp: DecideResponse) -> None:
+        if not self.semantic_cache.enabled or resp.blocked or resp.decision_source == "safe_default":
+            return
+        has_tools = bool(req.metadata and req.metadata.tool_count > 0)
+        has_schema = bool(req.metadata and req.metadata.has_response_format_schema)
+        self.semantic_cache.put(
+            prompt_text,
+            {
+                "tier": resp.tier,
+                "confidence": resp.confidence,
+                "probabilities": resp.probabilities,
+            },
+            tenant_id=(req.tenant_id or "default").strip() or "default",
+            policy_epoch=f"{self.config.version}:{self.config.safety_policy_epoch}",
+            temperature=req.temperature,
+            has_tools=has_tools,
+            has_response_format=has_schema,
+        )
+
+    def record_feedback(self, req: FeedbackRequest) -> FeedbackResponse:
+        """Applies online ACI risk-control and LinUCB contextual bandit updates from production feedback."""
+        aci_updated = False
+        aci_under: bool | None = None
+        aci_alpha: float | None = None
+
+        if self.config.aci_enabled and req.true_tier is not None:
+            probs = req.probabilities
+            if not probs:
+                pred = self.fast_router.predict([{"role": "user", "content": req.prompt}])
+                probs = pred.probabilities
+            aci_under = self.aci_state.update(probs, req.true_tier, req.chosen_tier)
+            aci_alpha = round(self.aci_state.alpha_t, 4)
+            aci_updated = True
+
+        bandit_updated = False
+        bandit_reward: float | None = None
+        if self.config.bandit_enabled:
+            if req.reward is not None:
+                reward = float(req.reward)
+            else:
+                reward = 1.0 - (0.45 if req.cancelled else 0.0) - (0.30 if req.retried else 0.0)
+                if req.true_tier is not None and _TIER_ORDER[req.chosen_tier] < _TIER_ORDER[req.true_tier]:
+                    reward -= 0.40
+            ctx = extract_bandit_context(req.prompt, self.bandit_twin_states)
+            self.bandit_router.update(req.chosen_tier, ctx, reward)
+            bandit_updated = True
+            bandit_reward = round(reward, 4)
+
+        return FeedbackResponse(
+            status="recorded",
+            aci_updated=aci_updated,
+            aci_under_routed=aci_under,
+            aci_alpha_t=aci_alpha,
+            bandit_updated=bandit_updated,
+            bandit_reward=bandit_reward,
+        )
+
+    def research_stats(self) -> dict[str, Any]:
+        """Returns live runtime telemetry for graduated M8 research controllers."""
+        return {
+            "aci": {
+                "enabled": self.config.aci_enabled,
+                **self.aci_state.snapshot(),
+            },
+            "bandit": {
+                "enabled": self.config.bandit_enabled,
+                **self.bandit_router.snapshot(),
+            },
+            "semantic_cache": {
+                "enabled": self.semantic_cache.enabled,
+                "similarity_threshold": self.semantic_cache.similarity_threshold,
+                "lookups": self.semantic_cache.stats.lookups,
+                "hits": self.semantic_cache.stats.hits,
+                "misses": self.semantic_cache.stats.misses,
+                "guardrail_bypasses": self.semantic_cache.stats.guardrail_bypasses,
+                "bypass_reasons": dict(self.semantic_cache.stats.bypass_reasons),
+            },
+        }
 
     async def decide(self, req: DecideRequest) -> DecideResponse:
         resp = await self._decide_stateless(req)
@@ -483,6 +612,7 @@ class DecisionCascade:
         cache_key = self.routing_cache.make_key(
             self.config.version, self.config.safety_policy_epoch, req
         )
+        prompt_text = extract_text_from_messages(req.messages)
         bypass_rc = force_low or bool(req.session_id) or self.trajectory.has_correction_signal(req.messages)
         if not bypass_rc:
             cached = self.routing_cache.get(cache_key)
@@ -499,24 +629,73 @@ class DecisionCascade:
                     probabilities=cached.probabilities,
                 )
 
+            # Opt-in Guardrailed Semantic Cache lookup (runs strictly AFTER Path A safety screening!)
+            if self.semantic_cache.enabled:
+                sem_hit, sim_score, _ = self.semantic_cache.lookup(
+                    prompt_text,
+                    tenant_id=(req.tenant_id or "default").strip() or "default",
+                    policy_epoch=f"{self.config.version}:{self.config.safety_policy_epoch}",
+                    temperature=req.temperature,
+                    has_tools=bool(req.metadata and req.metadata.tool_count > 0),
+                    has_response_format=bool(req.metadata and req.metadata.has_response_format_schema),
+                )
+                if sem_hit is not None:
+                    return DecideResponse(
+                        tier=sem_hit["tier"],
+                        decision_source="semantic_cache",
+                        confidence=max(0.0, min(1.0, float(sim_score))),
+                        blocked=False,
+                        injection_probability=inj_prob,
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                        escalated=False,
+                        escalation_reason="semantic_cache_hit",
+                        probabilities=sem_hit.get("probabilities", {}),
+                    )
+
         # Path B1: Fast-First Hierarchical Cascade (LOOM-ML-004: Stage 0 -> Stage 1 INT8 -> Stage 2 on abstention)
         if self.routing_mode == "fast_first" and not force_low:
             fast_pred = self.fast_router.predict(req.messages, req.metadata)
+            chosen_tier: TierName = fast_pred.tier
+            chosen_source: str = fast_pred.decision_source
+            chosen_conf: float = fast_pred.confidence
+            chosen_escalated = False
+            chosen_reason = fast_pred.stage0_reason
+
+            # Opt-in LinUCB Contextual Bandit routing (never overrides Stage-0 structural floors)
+            if self.config.bandit_enabled and fast_pred.stage0_reason is None:
+                ctx = extract_bandit_context(prompt_text, self.bandit_twin_states)
+                bandit_arm, _ = self.bandit_router.select_arm(ctx)
+                chosen_tier = bandit_arm  # type: ignore[assignment]
+                chosen_source = "linucb_bandit"
+                chosen_conf = max(0.5, float(fast_pred.probabilities.get(chosen_tier, fast_pred.confidence)))
+
+            # Opt-in Online ACI Conformal Risk Control safety envelope
+            if self.config.aci_enabled and fast_pred.probabilities:
+                aci_tier, aci_escalated = self.aci_state.select_tier(fast_pred.probabilities)
+                if _TIER_ORDER[aci_tier] > _TIER_ORDER[chosen_tier]:  # type: ignore[index]
+                    chosen_tier = aci_tier  # type: ignore[assignment]
+                    chosen_escalated = True
+                    chosen_reason = "aci_conformal_risk_bound"
+                elif aci_escalated and chosen_reason is None:
+                    chosen_escalated = True
+                    chosen_reason = "aci_conformal_risk_bound"
+
             if not fast_pred.abstain_to_stage2 or (
                 not self.gemini_engine.is_configured and not self.laya_engine.is_loaded
             ):
                 resp = DecideResponse(
-                    tier=fast_pred.tier,
-                    decision_source=fast_pred.decision_source,  # type: ignore[arg-type]
-                    confidence=fast_pred.confidence,
+                    tier=chosen_tier,
+                    decision_source=chosen_source,  # type: ignore[arg-type]
+                    confidence=chosen_conf,
                     blocked=False,
                     injection_probability=inj_prob,
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
-                    escalated=False,
-                    escalation_reason=fast_pred.stage0_reason,
+                    escalated=chosen_escalated,
+                    escalation_reason=chosen_reason,
                     probabilities=fast_pred.probabilities,
                 )
                 self.routing_cache.put(cache_key, resp)
+                self._record_semantic_cache(req, prompt_text, resp)
                 self._maybe_spawn_shadow(req, resp)
                 return resp
 
@@ -535,6 +714,7 @@ class DecisionCascade:
                         escalation_reason="stage1_conformal_abstention",
                     )
                     self.routing_cache.put(cache_key, resp)
+                    self._record_semantic_cache(req, prompt_text, resp)
                     self._maybe_spawn_shadow(req, resp)
                     return resp
                 except Exception as exc:
@@ -555,23 +735,25 @@ class DecisionCascade:
                         probabilities=t1.probabilities,
                     )
                     self.routing_cache.put(cache_key, resp)
+                    self._record_semantic_cache(req, prompt_text, resp)
                     self._maybe_spawn_shadow(req, resp)
                     return resp
                 except Exception as exc:
                     logger.warning("Stage 2 Laya failed on abstention (%s); keeping Stage 1 prediction", exc)
 
             resp = DecideResponse(
-                tier=fast_pred.tier,
-                decision_source=fast_pred.decision_source,  # type: ignore[arg-type]
-                confidence=fast_pred.confidence,
+                tier=chosen_tier,
+                decision_source=chosen_source,  # type: ignore[arg-type]
+                confidence=chosen_conf,
                 blocked=False,
                 injection_probability=inj_prob,
                 latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
-                escalated=False,
-                escalation_reason=None,
+                escalated=chosen_escalated,
+                escalation_reason=chosen_reason,
                 probabilities=fast_pred.probabilities,
             )
             self.routing_cache.put(cache_key, resp)
+            self._record_semantic_cache(req, prompt_text, resp)
             return resp
 
         # Path B2: Laya-First Cascade with LOOM-ML-001 Fix (NEVER discard valid Laya output for regex heuristics when offline!)

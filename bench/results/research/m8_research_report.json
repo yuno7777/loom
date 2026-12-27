@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-27T17:40:28.332815+00:00",
+  "generated_at_utc": "2026-12-27T18:00:17.185179+00:00",
   "results": {
     "semantic_cache": {
       "experiment": "LOOM-CACHE-008_guardrailed_semantic_cache",
@@ -137,8 +137,8 @@
       "ood_fp32_accuracy": 0.9667,
       "ood_int8_accuracy": 0.9667,
       "fp32_int8_agreement": 1.0,
-      "cpu_p50_latency_ms": 0.3363,
-      "cpu_p95_latency_ms": 0.7037
+      "cpu_p50_latency_ms": 0.3615,
+      "cpu_p95_latency_ms": 0.8482
     }
   }
 }

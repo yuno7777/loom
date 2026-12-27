@@ -64,13 +64,18 @@ def run_semantic_cache_guardrail_eval() -> dict[str, Any]:
     }
 
 
-def run_all_research_experiments(output_dir: Path | None = None) -> dict[str, Any]:
+def run_all_research_experiments(
+    output_dir: Path | None = None,
+    student_export_path: Path | None = None,
+) -> dict[str, Any]:
     sem = run_semantic_cache_guardrail_eval()
     aci = run_aci_shift_experiment()
     bandit = run_contextual_bandit_experiment()
     spec = run_speculative_cascade_experiment()
     lag = run_lagrangian_ablation_experiment()
-    _, distill = train_distilled_student()
+    student, distill = train_distilled_student()
+    if student_export_path is not None:
+        student.export_weights_json(student_export_path)
 
     bundle = {
         "generated_at_utc": datetime.now(UTC).isoformat(),
@@ -132,7 +137,8 @@ def run_all_research_experiments(output_dir: Path | None = None) -> dict[str, An
 def main() -> None:
     root = Path(__file__).resolve().parents[3]
     out_dir = root / "bench" / "results" / "research"
-    res = run_all_research_experiments(out_dir)
+    student_json = root / "rust" / "loom-proxy" / "src" / "student_weights.json"
+    res = run_all_research_experiments(out_dir, student_export_path=student_json)
     print(json.dumps(res["results"], indent=2))
 
 

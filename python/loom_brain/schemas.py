@@ -12,6 +12,8 @@ DecisionSource = Literal[
     "fast_router_int8",
     "onnx_local",
     "routing_cache",
+    "semantic_cache",
+    "linucb_bandit",
     "laya_local",
     "gemini_decision_1",
     "heuristic_fallback",
@@ -35,6 +37,8 @@ class DecideRequest(BaseModel):
     has_multimodal: bool = False
     request_id: str | None = None
     session_id: str | None = None
+    tenant_id: str | None = None
+    temperature: float | None = None
     force_low_confidence: bool = False
     metadata: RoutingMetadata | None = None
 
@@ -50,3 +54,24 @@ class DecideResponse(BaseModel):
     escalated: bool = False
     escalation_reason: str | None = None
     probabilities: dict[str, float] = Field(default_factory=dict)
+
+
+class FeedbackRequest(BaseModel):
+    """Online feedback payload for ACI risk control and LinUCB contextual bandit updates."""
+
+    prompt: str = Field(min_length=1)
+    chosen_tier: TierName
+    true_tier: TierName | None = None
+    reward: float | None = Field(default=None, ge=-2.0, le=2.0)
+    probabilities: dict[str, float] | None = None
+    cancelled: bool = False
+    retried: bool = False
+
+
+class FeedbackResponse(BaseModel):
+    status: str = "recorded"
+    aci_updated: bool = False
+    aci_under_routed: bool | None = None
+    aci_alpha_t: float | None = None
+    bandit_updated: bool = False
+    bandit_reward: float | None = None

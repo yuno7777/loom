@@ -1,6 +1,6 @@
 # Milestone 8 Research Frontier — Experimental Results
 
-Generated: `2026-12-27T17:40:28.332815+00:00` (zero-key offline reproducible runs)
+Generated: `2026-12-27T18:00:17.185179+00:00` (zero-key offline reproducible runs)
 
 ## 1. Guardrailed Semantic Cache (`LOOM-CACHE-008`)
 - Benign paraphrase hit rate: **100.0%**
@@ -28,4 +28,4 @@ Generated: `2026-12-27T17:40:28.332815+00:00` (zero-key offline reproducible run
 - **Lagrangian Joint (Quality+Cost+SLO+KV)**: Quality=0.8033, Cost=$0.000231/req, Latency=149.2 ms, SLO Violation=0.0%, KV Affinity=38.0%
 
 ## 6. Distilled INT8 Student Router (`LOOM-RES-005`)
-- Student size: **12,636 bytes** (12,483 params), OOD INT8 Accuracy: **96.67%** (FP32/INT8 agreement: **100.00%**), CPU p95: **0.7037 ms**
+- Student size: **12,636 bytes** (12,483 params), OOD INT8 Accuracy: **96.67%** (FP32/INT8 agreement: **100.00%**), CPU p95: **0.8482 ms**

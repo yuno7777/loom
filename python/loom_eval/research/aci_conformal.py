@@ -11,58 +11,15 @@ to <= alpha_target without requiring i.i.d. exchangeability.
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from loom_brain.fast_router import FastStage1Router
+from loom_brain.online_controllers import RANK_TIER, TIER_RANK, ACIRouterState
 from loom_eval.benchmarks import BenchmarkRecord, load_ood_benchmark
 
-TIER_RANK = {"local_small": 0, "local_medium": 1, "frontier_reasoning": 2}
-RANK_TIER = {0: "local_small", 1: "local_medium", 2: "frontier_reasoning"}
-
-
-@dataclass
-class ACIRouterState:
-    alpha_target: float = 0.05
-    gamma: float = 0.04
-    window_size: int = 80
-    alpha_t: float = 0.05
-    recent_nonconformity: deque[float] | None = None
-
-    def __post_init__(self) -> None:
-        if self.recent_nonconformity is None:
-            self.recent_nonconformity = deque([0.15] * 20, maxlen=self.window_size)
-
-    def current_threshold(self) -> float:
-        assert self.recent_nonconformity is not None
-        q = float(np.clip(1.0 - self.alpha_t, 0.50, 0.999))
-        return float(np.quantile(np.asarray(self.recent_nonconformity, dtype=np.float64), q))
-
-    def select_tier(self, probs: dict[str, float]) -> tuple[str, bool]:
-        """Select cheapest tier whose cumulative conformal prediction set covers true tier."""
-        q_hat = self.current_threshold()
-        # Conformal prediction set C(x) = {t : 1 - P(t|x) <= q_hat}
-        included = [t for t, p in probs.items() if (1.0 - p) <= q_hat]
-        if not included:
-            best = max(probs.items(), key=lambda kv: kv[1])[0]
-            included = [best]
-        # Safe conservative selection: pick highest-ranked tier in C(x) to bound under-routing risk
-        chosen = max(included, key=lambda t: TIER_RANK[t])
-        argmax_tier = max(probs.items(), key=lambda kv: kv[1])[0]
-        return chosen, chosen != argmax_tier
-
-    def update(self, probs: dict[str, float], true_tier: str, chosen_tier: str) -> bool:
-        """Online ACI feedback step after observing true difficulty / delayed quality signal."""
-        assert self.recent_nonconformity is not None
-        under_routed = TIER_RANK[chosen_tier] < TIER_RANK[true_tier]
-        nonconf = 1.0 - float(probs.get(true_tier, 0.0))
-        self.recent_nonconformity.append(nonconf)
-        err_t = 1.0 if under_routed else 0.0
-        self.alpha_t = float(np.clip(self.alpha_t + self.gamma * (self.alpha_target - err_t), 0.002, 0.45))
-        return under_routed
+__all__ = ["ACIRouterState", "RANK_TIER", "TIER_RANK", "run_aci_shift_experiment"]
 
 
 def run_aci_shift_experiment(

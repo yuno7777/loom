@@ -11,10 +11,10 @@ FP32 -> INT8 quantization fidelity and CPU inference speed.
 
 from __future__ import annotations
 
-import hashlib
-import re
+import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -24,26 +24,49 @@ from loom_eval.benchmarks import TIERS, load_ood_benchmark
 from loom_eval.dataset import load_eval_dataset
 
 TIER_TO_IDX = {t: i for i, t in enumerate(TIERS)}
-_WORD_RE = re.compile(r"[\w']+", re.UNICODE)
+
+
+def _fnv1a_32(data: bytes) -> int:
+    """Deterministic 32-bit FNV-1a hash shared identically between Python and Rust."""
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def _extract_words(text: str) -> list[str]:
+    """Unicode word extractor matching Rust `c.is_alphanumeric() || c == '_' || c == '\\''`."""
+    words: list[str] = []
+    buf: list[str] = []
+    for ch in text:
+        if ch.isalnum() or ch in ("_", "'"):
+            buf.append(ch)
+        elif buf:
+            words.append("".join(buf))
+            buf.clear()
+    if buf:
+        words.append("".join(buf))
+    return words
 
 
 def _featurize_multilingual(prompt: str, dim: int = 256) -> np.ndarray:
-    """Language-agnostic hashed word + character 3-gram + structural feature vector."""
+    """Language-agnostic hashed word + char 3-gram + structural feature vector (bit-exact with Rust)."""
     vec = np.zeros(dim, dtype=np.float32)
     low = prompt.lower().strip()
-    words = _WORD_RE.findall(low)
+    words = _extract_words(low)
+    hash_slots = dim - 8
     for w in words:
-        h = int.from_bytes(hashlib.blake2b(f"w:{w}".encode(), digest_size=4).digest(), "little")
+        h = _fnv1a_32(f"w:{w}".encode())
         sign = 1.0 if (h & 1) == 0 else -1.0
-        vec[(h >> 1) % (dim - 8)] += sign
+        vec[(h >> 1) % hash_slots] += sign
     for i in range(max(0, len(low) - 2)):
         cg = f"c:{low[i : i + 3]}"
-        h = int.from_bytes(hashlib.blake2b(cg.encode(), digest_size=4).digest(), "little")
+        h = _fnv1a_32(cg.encode())
         sign = 1.0 if (h & 1) == 0 else -1.0
-        vec[(h >> 1) % (dim - 8)] += 0.35 * sign
-    norm = float(np.linalg.norm(vec[: dim - 8]))
+        vec[(h >> 1) % hash_slots] += 0.35 * sign
+    norm = float(np.linalg.norm(vec[:hash_slots]))
     if norm > 1e-8:
-        vec[: dim - 8] /= norm
+        vec[:hash_slots] /= norm
 
     # Last 8 slots: compact structural signals (length, code, math, reasoning, multilingual script)
     vec[dim - 8] = min(1.0, len(words) / 40.0)
@@ -84,6 +107,24 @@ class DistilledINT8Student:
         logits = h @ w2 + self.b2
         probs = _softmax(logits)
         return {t: float(probs[i]) for i, t in enumerate(TIERS)}
+
+    def export_weights_json(self, output_path: Path) -> None:
+        """Export compact INT8 weights for zero-hop embedded Rust inference in loom-proxy."""
+        payload = {
+            "version": 1,
+            "hash": "fnv1a_32",
+            "dim": int(self.dim),
+            "hidden": int(self.b1.shape[0]),
+            "tiers": list(TIERS),
+            "w1_scale": float(self.w1_scale),
+            "w2_scale": float(self.w2_scale),
+            "w1_q": [int(v) for v in self.w1_q.flatten()],
+            "b1": [round(float(v), 6) for v in self.b1.flatten()],
+            "w2_q": [int(v) for v in self.w2_q.flatten()],
+            "b2": [round(float(v), 6) for v in self.b2.flatten()],
+        }
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
 def _quantize_symmetric_int8(arr: np.ndarray) -> tuple[np.ndarray, float]:

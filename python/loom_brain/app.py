@@ -15,11 +15,11 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from loom_brain.cascade import DecisionCascade, load_unified_cascade_config
+from loom_brain.cascade import DecisionCascade, UnifiedCascadeConfig, load_unified_cascade_config
 from loom_brain.fast_router import FastStage1Router
 from loom_brain.gemini_engine import GeminiDecisionEngine
 from loom_brain.laya_engine import LayaEngine
-from loom_brain.schemas import DecideRequest, DecideResponse
+from loom_brain.schemas import DecideRequest, DecideResponse, FeedbackRequest, FeedbackResponse
 
 logging.basicConfig(
     level=os.getenv("LOOM_LOG_LEVEL", "INFO"),
@@ -50,8 +50,9 @@ def create_app(
     preload_laya: bool = True,
     routing_mode: str | None = None,
     internal_auth_token: str | None = None,
+    config: UnifiedCascadeConfig | None = None,
 ) -> FastAPI:
-    cfg = load_unified_cascade_config()
+    cfg = config or load_unified_cascade_config()
     laya_inst = laya_engine or LayaEngine()
     gemini_inst = gemini_engine or GeminiDecisionEngine(
         injection_threshold=cfg.injection_threshold
@@ -164,6 +165,16 @@ def create_app(
     @app.get("/v1/shadow/stats")
     async def shadow_stats() -> dict[str, Any]:
         return app.state.cascade.shadow_tracker.snapshot()
+
+    @app.post("/v1/feedback", response_model=FeedbackResponse)
+    async def record_feedback(req: FeedbackRequest, request: Request) -> FeedbackResponse:
+        _verify_internal_token(request, expected_internal_token)
+        return app.state.cascade.record_feedback(req)
+
+    @app.get("/v1/research/stats")
+    async def research_stats(request: Request) -> dict[str, Any]:
+        _verify_internal_token(request, expected_internal_token)
+        return app.state.cascade.research_stats()
 
     return app
 
