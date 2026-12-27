@@ -59,4 +59,84 @@ profiles:
       tokens_per_response: 8
       error_429_rate: 0.0
       error_502_rate: 0.0
+  chaos_v2_stream_faults:
+    # Realistic Chaos v2 streaming fault injection (mid-stream drops, malformed SSE, HTTP 200 errors, stalls)
+    local_small:
+      ttft_ms: 6
+      itl_ms: 2
+      tokens_per_response: 10
+      error_429_rate: 0.10
+      error_502_rate: 0.05
+      pre_first_token_abort_rate: 0.10
+      mid_stream_abort_rate: 0.15
+      malformed_sse_rate: 0.10
+      error_in_200_sse_rate: 0.10
+      stall_rate: 0.05
+      stall_ms: 80
+      lognormal_sigma: 0.35
+      tool_calls_rate: 0.5
+    local_medium:
+      ttft_ms: 12
+      itl_ms: 3
+      tokens_per_response: 12
+      error_429_rate: 0.05
+      error_502_rate: 0.0
+      mid_stream_abort_rate: 0.05
+      lognormal_sigma: 0.25
+      tool_calls_rate: 0.5
+    frontier_reasoning:
+      ttft_ms: 20
+      itl_ms: 4
+      tokens_per_response: 14
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+      lognormal_sigma: 0.20
+      tool_calls_rate: 0.5
+  chaos_v2_correlated_outage:
+    # Simultaneous multi-tier brownout testing retry budget & breaker isolation
+    local_small:
+      ttft_ms: 4
+      itl_ms: 1
+      tokens_per_response: 8
+      error_429_rate: 0.50
+      error_502_rate: 0.40
+      error_529_rate: 0.10
+    local_medium:
+      ttft_ms: 4
+      itl_ms: 1
+      tokens_per_response: 8
+      error_429_rate: 0.45
+      error_502_rate: 0.45
+      error_529_rate: 0.10
+    frontier_reasoning:
+      ttft_ms: 6
+      itl_ms: 2
+      tokens_per_response: 8
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+  chaos_v2_realistic_lognormal:
+    local_small:
+      ttft_ms: 18
+      itl_ms: 4
+      tokens_per_response: 24
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+      lognormal_sigma: 0.45
+      tool_calls_rate: 1.0
+    local_medium:
+      ttft_ms: 45
+      itl_ms: 8
+      tokens_per_response: 32
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+      lognormal_sigma: 0.40
+      tool_calls_rate: 1.0
+    frontier_reasoning:
+      ttft_ms: 120
+      itl_ms: 16
+      tokens_per_response: 48
+      error_429_rate: 0.0
+      error_502_rate: 0.0
+      lognormal_sigma: 0.35
+      tool_calls_rate: 1.0
 active_profile: "normal"

@@ -1,0 +1,7 @@
+strategy,accuracy_mean,accuracy_ci_low,accuracy_ci_high,severe_under_route_mean,downstream_quality_mean,cost_savings_pct,auqcc,savings_at_95pct_quality,p95_latency_ms
+always_small,0.3333,0.26,0.4067,1.0,0.5584,99.22,,,0.001
+always_frontier,0.3333,0.2598,0.4133,0.0,0.95,0.0,,,0.001
+random_baseline,0.3733,0.2933,0.46,0.34,0.7745,62.8,0.81194,29.46,0.005
+heuristic,0.7933,0.7267,0.86,0.34,0.8072,61.2,0.81657,0.0,0.5319
+routellm_mf_baseline,0.5267,0.4467,0.6,0.18,0.7312,74.94,0.84466,44.23,0.0167
+fast_stage1_int8,0.9533,0.9133,0.9867,0.0,0.9199,39.8,0.81907,39.8,0.9655

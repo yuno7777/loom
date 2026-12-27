@@ -69,6 +69,37 @@ def test_tier1_high_confidence_fast_path() -> None:
 
 
 def test_tier2_escalation_on_low_confidence_and_multimodal() -> None:
+    class _FakeLiveDecisions:
+        def create(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "answers": {
+                    "routing_tier": {"choice": "local_medium", "confidence": 0.91},
+                    "is_prompt_injection": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                }
+            }
+
+    class _FakeLiveClient:
+        decisions = _FakeLiveDecisions()
+
+    # 1. With live Tier 2 Gemini configured, low-confidence Laya (0.60) escalates to gemini_decision_1
+    app_live = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.60),
+        gemini_engine=GeminiDecisionEngine(api_key="test-key", client=_FakeLiveClient()),
+        preload_laya=False,
+    )
+    client_live = TestClient(app_live)
+    resp_live = client_live.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Write a Python function to reverse a list."}]},
+    )
+    assert resp_live.status_code == 200
+    live_data = resp_live.json()
+    assert live_data["decision_source"] == "gemini_decision_1"
+    assert live_data["escalated"] is True
+    assert live_data["escalation_reason"] == "low_confidence"
+
+    # 2. In zero-key offline mode (LOOM-ML-001), moderate Laya (0.60) is retained rather than overwritten by regex,
+    #    while multimodal payloads always escalate directly to Tier 2.
     app = create_app(
         laya_engine=_StubLaya(tier="local_small", conf=0.60),
         gemini_engine=GeminiDecisionEngine(api_key=""),
@@ -76,16 +107,14 @@ def test_tier2_escalation_on_low_confidence_and_multimodal() -> None:
     )
     client = TestClient(app)
 
-    # Low confidence triggers Tier 2 (offline heuristic_fallback)
     resp = client.post(
         "/v1/decide",
         json={"messages": [{"role": "user", "content": "Write a Python function to reverse a list."}]},
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["decision_source"] == "heuristic_fallback"
-    assert data["escalated"] is True
-    assert data["escalation_reason"] == "low_confidence"
+    assert data["decision_source"] == "laya_local"
+    assert data["escalation_reason"] == "offline_retained_laya"
 
     # Multimodal triggers Tier 2 directly
     resp_mm = client.post(
@@ -118,3 +147,62 @@ def test_tier3_safe_default_when_all_tiers_fail() -> None:
     assert data["tier"] == "local_medium"
     assert data["decision_source"] == "safe_default"
     assert data["confidence"] == 0.0
+
+
+def test_test_hooks_disabled_by_default() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.95),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/decide",
+        json={
+            "messages": [{"role": "user", "content": "Capital of France?"}],
+            "force_low_confidence": True,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["decision_source"] == "laya_local"
+    assert data["escalated"] is False
+
+
+def test_internal_auth_token_and_traceparent_propagation() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.95),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+        internal_auth_token="super-secret-internal-token",
+    )
+    client = TestClient(app)
+
+    # Missing token -> 401
+    resp_unauth = client.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp_unauth.status_code == 401
+
+    # Wrong token -> 401
+    resp_wrong = client.post(
+        "/v1/decide",
+        headers={"X-Loom-Internal-Token": "wrong-token"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp_wrong.status_code == 401
+
+    # Valid token + incoming W3C traceparent -> 200 + echoed traceparent
+    tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    resp_ok = client.post(
+        "/v1/decide",
+        headers={
+            "X-Loom-Internal-Token": "super-secret-internal-token",
+            "traceparent": tp,
+        },
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.headers.get("traceparent") == tp
+

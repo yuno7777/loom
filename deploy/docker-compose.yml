@@ -3,7 +3,7 @@ services:
     image: redis:7-alpine
     container_name: loom-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -17,7 +17,7 @@ services:
       dockerfile: rust/mock-upstream/Dockerfile
     container_name: loom-mock-upstream
     ports:
-      - "${LOOM_UPSTREAM_PORT:-8081}:8081"
+      - "127.0.0.1:${LOOM_UPSTREAM_PORT:-8081}:8081"
     environment:
       LOOM_UPSTREAM_PORT: "8081"
       LOOM_CHAOS_PROFILE_PATH: "/app/configs/chaos_profile.yaml"
@@ -34,21 +34,23 @@ services:
       dockerfile: python/Dockerfile
     container_name: loom-brain
     ports:
-      - "${LOOM_BRAIN_PORT:-8000}:8000"
+      - "127.0.0.1:${LOOM_BRAIN_PORT:-8000}:8000"
     environment:
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      LOOM_ROUTING_MODE: "${LOOM_ROUTING_MODE:-fast_first}"
       LOOM_LOCAL_CONFIDENCE_THRESHOLD: "${LOOM_LOCAL_CONFIDENCE_THRESHOLD:-0.85}"
       LOOM_DEVICE: "${LOOM_DEVICE:-cpu}"
-      LOOM_ALLOW_TEST_HOOKS: "${LOOM_ALLOW_TEST_HOOKS:-true}"
-      HF_HOME: "/root/.cache/huggingface"
+      LOOM_LOG_FORMAT: "${LOOM_LOG_FORMAT:-json}"
+      LOOM_ALLOW_TEST_HOOKS: "${LOOM_ALLOW_TEST_HOOKS:-false}"
+      HF_HOME: "/app/.cache/huggingface"
     volumes:
-      - hf_cache:/root/.cache/huggingface
+      - hf_cache:/app/.cache/huggingface
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
       interval: 10s
       timeout: 5s
       retries: 30
-      start_period: 30s
+      start_period: 15s
 
   loom-proxy:
     build:
@@ -56,13 +58,20 @@ services:
       dockerfile: rust/loom-proxy/Dockerfile
     container_name: loom-proxy
     ports:
-      - "${LOOM_PROXY_PORT:-8080}:8080"
+      - "127.0.0.1:${LOOM_PROXY_PORT:-8080}:8080"
     environment:
       LOOM_PROXY_PORT: "8080"
       LOOM_BRAIN_URL: "http://loom-brain:8000"
       LOOM_REDIS_URL: "redis://redis:6379"
       LOOM_UPSTREAM_URL: "http://mock-upstream:8081"
       LOOM_ROUTING_POLICY_PATH: "/app/configs/routing_policy.yaml"
+      LOOM_ALLOW_TEST_HOOKS: "${LOOM_ALLOW_TEST_HOOKS:-false}"
+      LOOM_EMBEDDED_ROUTER: "${LOOM_EMBEDDED_ROUTER:-false}"
+      LOOM_EGRESS_REDACTION: "${LOOM_EGRESS_REDACTION:-false}"
+      LOOM_LOG_FORMAT: "${LOOM_LOG_FORMAT:-json}"
+      LOOM_AUTH_MODE: "${LOOM_AUTH_MODE:-disabled_local}"
+      LOOM_API_KEYS: "${LOOM_API_KEYS:-}"
+      LOOM_CORS_ALLOWED_ORIGINS: "${LOOM_CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8088,http://127.0.0.1:8088}"
       RUST_LOG: "${RUST_LOG:-info,loom_proxy=info}"
     depends_on:
       redis:
@@ -77,11 +86,23 @@ services:
       timeout: 3s
       retries: 15
 
+  loom-console:
+    profiles: ["console"]
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: loom-console
+    ports:
+      - "127.0.0.1:${LOOM_CONSOLE_PORT:-8088}:8088"
+    depends_on:
+      loom-proxy:
+        condition: service_healthy
+
   prometheus:
     image: prom/prometheus:v2.55.1
     container_name: loom-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:
@@ -92,11 +113,11 @@ services:
     image: grafana/grafana:11.3.0
     container_name: loom-grafana
     ports:
-      - "${LOOM_GRAFANA_PORT:-3000}:3000"
+      - "127.0.0.1:${LOOM_GRAFANA_PORT:-3000}:3000"
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: loom-admin
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_SECURITY_ADMIN_USER: "${LOOM_GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${LOOM_GRAFANA_ADMIN_PASSWORD:-}"
+      GF_AUTH_ANONYMOUS_ENABLED: "${LOOM_GRAFANA_ANONYMOUS:-false}"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
     volumes:
       - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro

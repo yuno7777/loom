@@ -1,10 +1,11 @@
-"""Tier 1 Local Fast Path powered by convaiinnovations/laya (421M ModernBERT-large)."""
+"""Tier 1/2 Local Deep Classifier powered by convaiinnovations/laya (421M ModernBERT-large) with thread-safe loading & concurrency cap (LOOM-ML-003)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -67,18 +68,24 @@ def resolve_device(requested: str = "auto") -> str:
 
 
 class LayaEngine:
-    """Thread-safe wrapper around `convaiinnovations/laya` loaded once at startup."""
+    """Thread-safe wrapper around `convaiinnovations/laya` with single-flight load lock and concurrency semaphore."""
 
     def __init__(
         self,
         model_id: str = "convaiinnovations/laya",
         device: str | None = None,
         agent: Any | None = None,
+        max_concurrency: int | None = None,
     ) -> None:
         self.model_id = model_id
         self.device = resolve_device(device or os.getenv("LOOM_DEVICE", "auto"))
         self._agent: Any | None = agent
         self._loaded = agent is not None
+        self._load_lock = threading.Lock()
+        self._max_concurrency = max_concurrency or max(
+            1, int(os.getenv("LOOM_MAX_INFERENCE_CONCURRENCY", "2"))
+        )
+        self._semaphore: asyncio.Semaphore | None = None
 
     @property
     def is_loaded(self) -> bool:
@@ -87,14 +94,26 @@ class LayaEngine:
     def load(self) -> None:
         if self.is_loaded:
             return
-        import laya
+        with self._load_lock:
+            if self.is_loaded:
+                return
+            import laya
 
-        logger.info("Loading Laya model %s on device=%s", self.model_id, self.device)
-        self._agent = laya.load(self.model_id, device=self.device, vegaml=False)
-        # Run one warmup pass at startup so first live request avoids cold-start latency
-        _ = self._agent.predict({"request": "warmup"}, LAYA_ROUTING_QUESTIONS)
-        self._loaded = True
-        logger.info("Loaded and warmed up Laya model %s successfully", self.model_id)
+            # Tune PyTorch intra-op threads on CPU to prevent thread oversubscription under concurrency
+            if self.device == "cpu":
+                try:
+                    import torch
+
+                    cpu_threads = int(os.getenv("LOOM_TORCH_THREADS", "2"))
+                    torch.set_num_threads(max(1, cpu_threads))
+                except Exception:
+                    pass
+
+            logger.info("Loading Laya model %s on device=%s", self.model_id, self.device)
+            self._agent = laya.load(self.model_id, device=self.device, vegaml=False)
+            _ = self._agent.predict({"request": "warmup"}, LAYA_ROUTING_QUESTIONS)
+            self._loaded = True
+            logger.info("Loaded and warmed up Laya model %s successfully", self.model_id)
 
     def predict_sync(self, messages: list[dict[str, Any]]) -> LayaPrediction:
         if not self.is_loaded:
@@ -107,7 +126,10 @@ class LayaEngine:
         return self._parse_prediction(raw)
 
     async def predict(self, messages: list[dict[str, Any]]) -> LayaPrediction:
-        return await asyncio.to_thread(self.predict_sync, messages)
+        if self._semaphore is None:
+            self._semaphore = asyncio.Semaphore(self._max_concurrency)
+        async with self._semaphore:
+            return await asyncio.to_thread(self.predict_sync, messages)
 
     @staticmethod
     def _parse_prediction(raw: dict[str, Any]) -> LayaPrediction:
@@ -119,13 +141,8 @@ class LayaEngine:
             choice = "local_medium"
 
         probs_raw = routing.get("probabilities") or {}
-        probs = {
-            k: float(v)
-            for k, v in probs_raw.items()
-            if k in VALID_TIERS
-        }
+        probs = {k: float(v) for k, v in probs_raw.items() if k in VALID_TIERS}
 
-        # Prefer calibrated top-choice probability (`answer_confidence`) when present.
         if "answer_confidence" in routing and routing["answer_confidence"] is not None:
             conf = float(routing["answer_confidence"])
         elif probs:

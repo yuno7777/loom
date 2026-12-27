@@ -3,6 +3,7 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Card } from "@astryxdesign/core/Card";
 import { Heading, Text } from "@astryxdesign/core/Text";
 import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Table, pixel, proportional } from "@astryxdesign/core/Table";
@@ -115,7 +116,7 @@ export function BenchmarksView() {
     {
       key: "strategy",
       header: "Strategy",
-      width: pixel(225),
+      width: pixel(240),
       renderCell: (r) => (
         <Text type="code" weight="medium">
           {r.strategy}
@@ -178,8 +179,8 @@ export function BenchmarksView() {
     },
     {
       key: "p50Ms",
-      header: "p50 (CPU)",
-      width: pixel(105),
+      header: "CPU Latency",
+      width: pixel(135),
       renderCell: (r) => (
         <Text type="supporting" hasTabularNumbers>
           {r.p50Ms}
@@ -205,28 +206,34 @@ export function BenchmarksView() {
 
   return (
     <VStack gap={5}>
-      <VStack gap={1}>
-        <Text type="supporting" color="secondary">
-          Phase 5 measured artifacts · bench/results/
-        </Text>
-        <Heading level={2} accessibilityLevel={1}>
-          Benchmarks &amp; Evaluation
-        </Heading>
-        <Text type="supporting" color="secondary">
-          Verbatim local load-test, Zipfian caching, chaos failover, and 120-prompt loom_eval results.
-        </Text>
-      </VStack>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={1}>
+          <Text type="supporting" color="secondary">
+            Recorded benchmark artifacts · bench/results/
+          </Text>
+          <Heading level={2} accessibilityLevel={1}>
+            Benchmarks &amp; Evaluation
+          </Heading>
+          <Text type="supporting" color="secondary">
+            Verified OOD 150-prompt INT8 routing Pareto results and historical data-plane load-test snapshots.
+          </Text>
+        </VStack>
+        <Badge label="STATIC SNAPSHOT ARTIFACTS" variant="neutral" />
+      </HStack>
 
-      {/* Data-Plane Load Test Table */}
+      <Banner
+        status="info"
+        title="Static benchmark artifacts — not live traffic"
+        description="Cached mock proxy throughput (Suite A) must never be conflated with uncached real-model inference throughput. Re-run locally via bench/run_load_test.py and python -m loom_eval.benchmarks."
+      />
+
       <Card padding={5}>
         <VStack gap={4}>
           <HStack hAlign="between" vAlign="center">
             <Heading level={4} accessibilityLevel={2}>
-              Data-plane &amp; chaos load suites (oha + Redis 7)
+              Data-plane &amp; chaos load suites
             </Heading>
-            <Text type="supporting" color="secondary">
-              Suites A, B, and C
-            </Text>
+            <Badge label="STATIC SNAPSHOT" variant="neutral" />
           </HStack>
           <Table<LoadSuiteRow>
             data={LOAD_SUITES}
@@ -239,19 +246,18 @@ export function BenchmarksView() {
         </VStack>
       </Card>
 
-      {/* Control-Plane Evaluation Table */}
       <Card padding={5}>
         <VStack gap={4}>
           <HStack hAlign="between" vAlign="center">
             <VStack gap={0.5}>
               <Heading level={4} accessibilityLevel={2}>
-                Control-plane strategy comparison (loom_eval)
+                Control-plane routing &amp; safety evaluation (loom_eval)
               </Heading>
               <Text type="supporting" color="secondary">
-                110 routing prompts (40 small, 40 medium, 30 frontier) + 10 adversarial prompt-injection cases.
+                Includes Milestone 5 un-leaked 150-prompt OOD benchmark + 40-prompt multilingual/obfuscated safety set (0.0% benign FPR).
               </Text>
             </VStack>
-            <Badge label="Zero-Key Mode" variant="neutral" />
+            <Badge label="STATIC SNAPSHOT" variant="neutral" />
           </HStack>
           <Table<EvalStrategyRow>
             data={EVAL_STRATEGIES}
@@ -264,7 +270,6 @@ export function BenchmarksView() {
         </VStack>
       </Card>
 
-      {/* Bottom 2-Col: Cost Chart + Hardware Profile */}
       <Grid columns={{ minWidth: 360, max: 2, repeat: "fit" }} gap={4}>
         <Card padding={5}>
           <VStack gap={4}>
@@ -276,7 +281,7 @@ export function BenchmarksView() {
                 Evaluated at 500 input / 250 output tokens vs. $6,250.00 frontier baseline.
               </Text>
             </VStack>
-            <ResponsiveContainer width="100%" height={190}>
+            <ResponsiveContainer width="100%" height={200}>
               <BarChart
                 data={COST_COMPARISON_DATA}
                 layout="vertical"
@@ -296,7 +301,7 @@ export function BenchmarksView() {
                 <YAxis
                   type="category"
                   dataKey="strategy"
-                  width={120}
+                  width={140}
                   tick={{
                     fontSize: "var(--font-size-sm)",
                     fill: "var(--color-text-secondary)",
@@ -309,7 +314,7 @@ export function BenchmarksView() {
                   dataKey="costUsd"
                   fill="var(--color-data-categorical-blue)"
                   radius={[0, 4, 4, 0]}
-                  barSize={24}
+                  barSize={22}
                   isAnimationActive={false}
                 />
               </BarChart>
@@ -320,7 +325,7 @@ export function BenchmarksView() {
         <Card padding={5}>
           <VStack gap={4}>
             <Heading level={4} accessibilityLevel={2}>
-              Hardware &amp; toolchain telemetry
+              Hardware &amp; toolchain provenance
             </Heading>
             <MetadataList columns={2}>
               <MetadataListItem label="CPU">{HARDWARE_PROFILE.cpuModel}</MetadataListItem>
@@ -331,7 +336,7 @@ export function BenchmarksView() {
               <MetadataListItem label="OS">
                 {HARDWARE_PROFILE.os} ({HARDWARE_PROFILE.arch})
               </MetadataListItem>
-              <MetadataListItem label="Rust / oha">
+              <MetadataListItem label="Rust / Loadgen">
                 {HARDWARE_PROFILE.rustc} · {HARDWARE_PROFILE.oha}
               </MetadataListItem>
               <MetadataListItem label="Python / Docker">

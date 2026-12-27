@@ -1,0 +1,105 @@
+proxy:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/yuno7777/loom-proxy
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8080
+  resources:
+    requests:
+      cpu: 250m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 512Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 65
+  pdb:
+    enabled: true
+    minAvailable: 1
+  env:
+    LOOM_AUTH_MODE: "required"
+    LOOM_SSRF_STRICT: "true"
+    LOOM_LOG_FORMAT: "json"
+    LOOM_DISTRIBUTED_SYNC: "true"
+    LOOM_EGRESS_REDACTION: "true"
+    LOOM_HIDE_CACHE_HEADERS: "true"
+    LOOM_MAX_CONCURRENT_REQUESTS: "4096"
+    LOOM_SHUTDOWN_GRACE_SECS: "30"
+
+brain:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/yuno7777/loom-brain
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8000
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 70
+  env:
+    LOOM_ROUTING_MODE: "fast_first"
+    LOOM_DEVICE: "cpu"
+    LOOM_LOG_FORMAT: "json"
+
+redis:
+  # Point to managed Redis Enterprise, Elasticache, Memorystore, or Redis Sentinel HA endpoint (rediss:// supported)
+  url: "redis://loom-redis-master:6379"
+
+secrets:
+  # Name of pre-created Kubernetes Secret holding LOOM_API_KEYS, LOOM_INTERNAL_AUTH_TOKEN, and provider API keys
+  existingSecretName: "loom-gateway-secrets"
+
+routingPolicyYaml: |
+  version: "2.0"
+  baseline_tier: frontier_reasoning
+  cascade:
+    local_confidence_threshold: 0.85
+    injection_probability_threshold: 0.70
+    brain_timeout_ms: 800
+    safe_default_tier: local_medium
+    degraded_security_mode: balanced_prod
+  cache:
+    enabled: true
+    ttl_seconds: 300
+    prefix_window_messages: 4
+    bypass_header: X-Loom-Cache-Bypass
+    hide_cache_headers_for_unprivileged: true
+  circuit_breaker:
+    failure_threshold: 5
+    recovery_timeout_ms: 15000
+  tiers:
+    local_small:
+      model_id: loom-local-small-8b
+      upstream_url: http://mock-upstream:8081/v1/chat/completions
+      input_cost_per_1m_usd: 0.05
+      output_cost_per_1m_usd: 0.10
+      failover_chain: ["local_medium", "frontier_reasoning"]
+    local_medium:
+      model_id: loom-local-medium-32b
+      upstream_url: http://mock-upstream:8081/v1/chat/completions
+      input_cost_per_1m_usd: 0.25
+      output_cost_per_1m_usd: 0.60
+      failover_chain: ["frontier_reasoning", "local_small"]
+    frontier_reasoning:
+      model_id: loom-frontier-reasoning
+      upstream_url: http://mock-upstream:8081/v1/chat/completions
+      input_cost_per_1m_usd: 5.00
+      output_cost_per_1m_usd: 15.00
+      failover_chain: ["local_medium"]

@@ -1,0 +1,15 @@
+apiVersion: v2
+name: loom
+description: Production Helm chart for Loom — Rust-powered LLM Inference Gateway with independent data-plane and control-plane autoscaling
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+home: https://github.com/yuno7777/loom
+keywords:
+  - llm
+  - inference-gateway
+  - rust
+  - ai-router
+  - openai
+maintainers:
+  - name: Loom Maintainers

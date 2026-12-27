@@ -110,4 +110,8 @@ Artifacts: `bench/results/eval_summary.json`, `bench/results/eval_summary.csv`
 | `gemini_decision_1_only` | SKIPPED (no `GEMINI_API_KEY`) | — | — | — | — | — | — | — | — | — |
 | `cascade` | EVALUATED | 90.00% | 0.9022 | 16.67% | 100.00% | 549.257 | 2,061.700 | 2,700.782 | \$1,532.73 | **75.48%** |
 
-**Key Observation:** `laya_local_only` achieved **0.00% under-routing** on complex `frontier_reasoning` prompts while cutting inference spend by **60.51%**. Combining Laya with Tier 2 injection screening in `cascade` raises injection recall from `0.00%` to **100.00%** and cuts blended spend by **75.48%**.
+**Key Observations & Methodology Caveats (Baseline Artifacts):**
+- Suite A measures **cached Redis replay** of a single hot prompt against `mock-upstream` — it isolates Rust proxy + Redis overhead and must not be compared directly to uncached real-LLM inference throughput.
+- Suite B achieved 71.16% full-response cache hits (`prefix_cache_hits_total = 0` under baseline `prefix_window_messages = 4` vs. 2-message Zipf prefixes).
+- Suite C's zero-drop measurement applies specifically to simulated non-streaming primary-tier `429`/`502` faults with healthy backup tiers.
+- Suite D evaluates an internal 120-prompt dataset using flat 500/250 token assumptions; in baseline zero-key mode with `local_confidence_threshold = 0.85`, low-confidence CPU Laya outputs escalated to `heuristic_fallback`, explaining why baseline `cascade` matched `heuristic_only` accuracy while incurring Laya CPU latency.

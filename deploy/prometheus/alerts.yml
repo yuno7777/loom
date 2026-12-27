@@ -1,0 +1,69 @@
+groups:
+  - name: loom_gateway_slo_alerts
+    interval: 15s
+    rules:
+      - alert: LoomHigh5xxErrorRate
+        expr: |
+          (
+            sum(rate(loom_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(loom_requests_total[5m])), 0.001)
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "Loom proxy 5xx rate exceeds 1% SLO budget"
+          description: "5xx error ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: LoomHighProxyOverheadP99
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(loom_proxy_overhead_ms_bucket[5m]))) > 50
+        for: 5m
+        labels:
+          severity: warning
+          slo: latency
+        annotations:
+          summary: "Loom proxy p99 overhead exceeded 50 ms"
+          description: "p99 data-plane overhead is {{ $value }} ms. Check Redis latency and brain timeouts."
+
+      - alert: LoomCircuitBreakerOpen
+        expr: loom_circuit_breaker_state == 1
+        for: 1m
+        labels:
+          severity: warning
+          component: failover
+        annotations:
+          summary: "Circuit breaker OPEN for tier {{ $labels.tier }}"
+          description: "Tier {{ $labels.tier }} has tripped OPEN; traffic is automatically failing over."
+
+      - alert: LoomRedisCacheErrors
+        expr: rate(loom_cache_errors_total[5m]) > 1
+        for: 3m
+        labels:
+          severity: warning
+          component: cache
+        annotations:
+          summary: "Loom Redis L2 cache error rate elevated"
+          description: "Proxy is serving from L1/fail-open due to Redis errors ({{ $value }}/s)."
+
+      - alert: LoomRetryBudgetExhausted
+        expr: rate(loom_retry_budget_rejected_total[5m]) > 0.5
+        for: 2m
+        labels:
+          severity: critical
+          component: reliability
+        annotations:
+          summary: "Loom retry budget throttling retry storm"
+          description: "Upstream outage triggered retry-budget shedding ({{ $value }}/s)."
+
+      - alert: LoomPromptInjectionSpike
+        expr: rate(loom_requests_total{tier="blocked"}[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: "Sustained prompt injection blocking spike"
+          description: "Blocking {{ $value }} suspicious requests/sec; inspect audit logs."

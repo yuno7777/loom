@@ -4,7 +4,7 @@
   "tags": ["loom", "inference-router", "rust", "observability"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "panels": [
     {
@@ -48,8 +48,8 @@
     {
       "id": 3,
       "type": "gauge",
-      "title": "Cache Hit Ratio",
-      "gridPos": { "x": 0, "y": 8, "w": 8, "h": 7 },
+      "title": "Total Cache Hit Ratio (L1 + L2 + Coalesced)",
+      "gridPos": { "x": 0, "y": 8, "w": 6, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -69,8 +69,8 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Cumulative Cost Saved (USD)",
-      "gridPos": { "x": 8, "y": 8, "w": 8, "h": 7 },
+      "title": "Net Counterfactual Cost Saved (USD)",
+      "gridPos": { "x": 6, "y": 8, "w": 6, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -80,8 +80,28 @@
       },
       "targets": [
         {
-          "expr": "loom_cost_saved_usd_total",
-          "legendFormat": "USD Saved",
+          "expr": "loom_net_cost_saved_usd_total",
+          "legendFormat": "Net Saved",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Measured Actual Upstream Spend (USD)",
+      "gridPos": { "x": 12, "y": 8, "w": 6, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 4
+        }
+      },
+      "targets": [
+        {
+          "expr": "loom_actual_spend_usd_total",
+          "legendFormat": "Actual Spend",
           "refId": "A"
         }
       ]
@@ -89,14 +109,19 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Stale Requests Cancelled",
-      "gridPos": { "x": 16, "y": 8, "w": 8, "h": 7 },
+      "title": "Stale Requests Cancelled & Single-Flight Coalesced",
+      "gridPos": { "x": 18, "y": 8, "w": 6, "h": 7 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "targets": [
         {
           "expr": "loom_stale_requests_cancelled_total",
           "legendFormat": "Cancelled",
           "refId": "A"
+        },
+        {
+          "expr": "loom_singleflight_coalesced_total",
+          "legendFormat": "Coalesced",
+          "refId": "B"
         }
       ]
     },
@@ -104,7 +129,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Failover Events & Circuit Breaker State",
-      "gridPos": { "x": 0, "y": 15, "w": 24, "h": 8 },
+      "gridPos": { "x": 0, "y": 15, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "targets": [
         {
@@ -116,6 +141,35 @@
           "expr": "loom_circuit_breaker_state",
           "legendFormat": "cb {{tier}} (0=closed,1=open,2=half)",
           "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Cache Layers & Governance (L1 / Prefix / KV Affinity / Redactions)",
+      "gridPos": { "x": 12, "y": 15, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "expr": "rate(loom_l1_cache_hits_total[1m])",
+          "legendFormat": "L1 hits/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(loom_prefix_cache_hits_total[1m])",
+          "legendFormat": "Prefix hits/s",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(loom_kv_affinity_hits_total[1m])",
+          "legendFormat": "KV affinity/s",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(loom_egress_redactions_total[1m])",
+          "legendFormat": "Egress redactions/s",
+          "refId": "D"
         }
       ]
     }

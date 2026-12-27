@@ -26,17 +26,18 @@ Using `wiremock` and `tower::ServiceExt::oneshot`, tests the full Axum router en
 - Stale request-ID cancellation returning `499` for superseded in-flight requests.
 - Tier 3 safe default on `loom_brain` `503` and `400` policy block on prompt injection.
 
-## 3. Live End-to-End Verification (`bench/results/phase4_e2e_verification.log`)
+## 3. Live End-to-End Verification
 
-Boots Redis, `mock-upstream`, `loom_brain` (real `convaiinnovations/laya`), and `loom-proxy` and validates all 7 runtime paths: cache miss, cache hit, SSE streaming, forced `429`/`502` failover, low-confidence + multimodal escalation, live `loom_sdk`, and Prometheus `/metrics`.
+Boot Redis, `mock-upstream`, `loom_brain`, and `loom-proxy` locally to validate all runtime paths: cache miss, cache hit, SSE streaming, forced `429`/`502` failover (when `LOOM_ALLOW_TEST_HOOKS=true`), low-confidence + multimodal escalation, live `loom_sdk`, and Prometheus `/metrics`.
 
-## 4. Deterministic $0 Chaos & Multi-Million Request Load Testing
+## 4. Deterministic \$0 Chaos & Multi-Million Request Load Testing
 
-`mock-upstream` replaces paid LLM APIs with deterministic YAML-configured latency and fault injection (`configs/chaos_profile.yaml`), enabling 2,000,000-request throughput tests and 50,000-request chaos-failover tests at \$0.00 API cost.
+`mock-upstream` replaces paid LLM APIs with deterministic YAML-configured latency and fault injection (`configs/chaos_profile.yaml`), enabling multi-million request throughput tests and 50,000-request chaos-failover tests at \$0.00 API cost.
 
 ## 5. CI Enforcement (`.github/workflows/ci.yml`)
 
-Every push and pull request runs three parallel jobs:
+Every push and pull request runs four parallel jobs:
 - `rust-ci`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - `python-ci`: `uv sync --frozen`, `uv run ruff check .`, `uv run pytest -v -m "not slow_download"`.
+- `frontend-ci`: `npm ci`, `npm run build`, `npx astryx doctor`.
 - `docker-build`: `docker compose -f deploy/docker-compose.yml config --quiet` and `docker compose -f deploy/docker-compose.yml build`.
