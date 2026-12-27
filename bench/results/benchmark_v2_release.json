@@ -1,0 +1,358 @@
+{
+  "hardware": {
+    "timestamp_utc": "2026-12-27T17:44:42.499136+00:00",
+    "git_commit_sha": "001b016a8b70739c0da353ac0486f677e2036b18",
+    "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu_count": 4,
+    "ram_gb": 15.64,
+    "python_version": "3.12.16"
+  },
+  "suites": {
+    "A_cached_l1_l2_peak": {
+      "mode": "json",
+      "url": "http://127.0.0.1:18080/v1/chat/completions",
+      "total_requests": 40000,
+      "concurrency": 64,
+      "elapsed_seconds": 1.8697,
+      "rps": 21393.64,
+      "status_counts": {
+        "200": 40000
+      },
+      "transport_errors": 0,
+      "cache_header_counts": {
+        "HIT": 40000
+      },
+      "cache_layer_counts": {
+        "L1": 40000
+      },
+      "latency_ms": {
+        "mean": 2.968,
+        "p50": 2.286,
+        "p95": 7.591,
+        "p99": 9.938,
+        "p999": 13.345,
+        "max": 24.721,
+        "count": 40000
+      },
+      "sse_truncated": 0
+    },
+    "B_uncached_json_passthrough": {
+      "mode": "json",
+      "url": "http://127.0.0.1:18080/v1/chat/completions",
+      "total_requests": 3000,
+      "concurrency": 64,
+      "elapsed_seconds": 4.6331,
+      "rps": 647.52,
+      "status_counts": {
+        "200": 3000
+      },
+      "transport_errors": 0,
+      "cache_header_counts": {
+        "BYPASS": 3000
+      },
+      "cache_layer_counts": {},
+      "latency_ms": {
+        "mean": 98.265,
+        "p50": 92.885,
+        "p95": 132.274,
+        "p99": 160.639,
+        "p999": 173.438,
+        "max": 174.221,
+        "count": 3000
+      },
+      "sse_truncated": 0
+    },
+    "C_streaming_sse_ttft_itl": {
+      "mode": "sse",
+      "url": "http://127.0.0.1:18080/v1/chat/completions",
+      "total_requests": 1000,
+      "concurrency": 32,
+      "elapsed_seconds": 5.6285,
+      "rps": 177.67,
+      "status_counts": {
+        "200": 1000
+      },
+      "transport_errors": 0,
+      "cache_header_counts": {
+        "BYPASS": 1000
+      },
+      "cache_layer_counts": {},
+      "latency_ms": {
+        "mean": 177.216,
+        "p50": 170.196,
+        "p95": 211.63,
+        "p99": 250.469,
+        "p999": 251.969,
+        "max": 251.969,
+        "count": 1000
+      },
+      "sse_ttft_ms": {
+        "mean": 95.438,
+        "p50": 93.528,
+        "p95": 111.948,
+        "p99": 124.062,
+        "p999": 130.406,
+        "max": 130.406,
+        "count": 1000
+      },
+      "sse_itl_ms": {
+        "mean": 3.404,
+        "p50": 5.458,
+        "p95": 6.982,
+        "p99": 7.398,
+        "p999": 7.998,
+        "max": 10.302,
+        "count": 24000
+      },
+      "sse_truncated": 0
+    },
+    "D_zipf_multiturn_cache_ramp": {
+      "mode": "zipf",
+      "url": "http://127.0.0.1:18080/v1/chat/completions",
+      "total_requests": 2000,
+      "concurrency": 64,
+      "elapsed_seconds": 1.7259,
+      "rps": 1158.82,
+      "status_counts": {
+        "200": 2000
+      },
+      "transport_errors": 0,
+      "cache_header_counts": {
+        "COALESCED": 152,
+        "HIT": 1670,
+        "MISS": 178
+      },
+      "cache_layer_counts": {
+        "L1": 1670
+      },
+      "latency_ms": {
+        "mean": 49.877,
+        "p50": 3.126,
+        "p95": 356.78,
+        "p99": 497.406,
+        "p999": 585.386,
+        "max": 585.447,
+        "count": 2000
+      },
+      "sse_truncated": 0
+    },
+    "E_chaos_failover": {
+      "mode": "json",
+      "url": "http://127.0.0.1:18080/v1/chat/completions",
+      "total_requests": 2000,
+      "concurrency": 32,
+      "elapsed_seconds": 3.3718,
+      "rps": 593.16,
+      "status_counts": {
+        "200": 1307,
+        "502": 693
+      },
+      "transport_errors": 0,
+      "cache_header_counts": {
+        "BYPASS": 2000
+      },
+      "cache_layer_counts": {},
+      "latency_ms": {
+        "mean": 53.667,
+        "p50": 50.921,
+        "p95": 71.633,
+        "p99": 84.958,
+        "p999": 86.657,
+        "max": 89.506,
+        "count": 2000
+      },
+      "sse_truncated": 0
+    },
+    "G_soak": {
+      "duration_sec": 4,
+      "samples": [
+        {
+          "rps": 21596.77,
+          "p99_ms": 4.852,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 20108.31,
+          "p99_ms": 5.576,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18561.85,
+          "p99_ms": 6.7,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 22644.44,
+          "p99_ms": 5.238,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 21358.77,
+          "p99_ms": 5.857,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 20956,
+          "p99_ms": 5.345,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18111.99,
+          "p99_ms": 6.141,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 19780.67,
+          "p99_ms": 6.012,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18529.76,
+          "p99_ms": 6.21,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18936.5,
+          "p99_ms": 5.813,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 16471.79,
+          "p99_ms": 7.114,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 19133.05,
+          "p99_ms": 6.385,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 15084.97,
+          "p99_ms": 7.512,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 16291.49,
+          "p99_ms": 7.409,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 20417.07,
+          "p99_ms": 6.376,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18355.69,
+          "p99_ms": 6.282,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 19715.42,
+          "p99_ms": 6.115,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18223.23,
+          "p99_ms": 6.301,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18267.54,
+          "p99_ms": 5.895,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 19349.7,
+          "p99_ms": 5.774,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 21743.16,
+          "p99_ms": 5.576,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 20079.62,
+          "p99_ms": 5.673,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 17608.16,
+          "p99_ms": 7.576,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 19430.49,
+          "p99_ms": 7.918,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 20139.5,
+          "p99_ms": 5.508,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18193.48,
+          "p99_ms": 9.562,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 19666.49,
+          "p99_ms": 5.459,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18309.68,
+          "p99_ms": 6.668,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 22383.09,
+          "p99_ms": 5.018,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 17915.21,
+          "p99_ms": 6.527,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 17469.28,
+          "p99_ms": 6.267,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 20417.91,
+          "p99_ms": 5.473,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 15414.87,
+          "p99_ms": 5.906,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 18135.23,
+          "p99_ms": 6.129,
+          "proxy_rss_mb": 19.11
+        },
+        {
+          "rps": 21252.96,
+          "p99_ms": 5.778,
+          "proxy_rss_mb": 19.12
+        },
+        {
+          "rps": 19513.39,
+          "p99_ms": 5.62,
+          "proxy_rss_mb": 19.12
+        }
+      ]
+    }
+  },
+  "process_rss_mb": {
+    "loom_proxy": 19.12,
+    "loom_brain": 22.76,
+    "mock_upstream": 5.72
+  }
+}

@@ -1,60 +1,58 @@
-# Session Handoff — Loom Autonomous Principal Engineering Audit
+# Session Handoff — Loom v0.2.0 Implementation Complete
 
-**Audit Completed:** 2026-12-27  
+**Completed:** 2026-12-27  
 **Repository:** `https://github.com/yuno7777/loom`  
-**Branch / Pinned Commit SHA:** `main` @ `2a69a333e0912cd8d2e6d6691bfe7683634a1984`  
-**Implementation Status:** **STOPPED BEFORE IMPLEMENTATION (Planning Phase Complete — Awaiting User Approval)**
+**Pristine Base Branch (`main` — untouched):** `2a69a333e0912cd8d2e6d6691bfe7683634a1984`  
+**Implementation Branch (local only — NOT pushed):** `feat/loom-v2`  
+**Task Registry Status (`planning/TASK_REGISTRY.json`):** **93 / 94 Completed**, **1 Honestly Blocked** (`LOOM-EVAL-005` — live paid Gemini/OpenAI/Anthropic API + GPU study; offline dry-run harness verified)
 
 ---
 
-## 1. Current Repository & Workspace State
+## 1. Milestone Commit Log (`main..feat/loom-v2`)
 
-- **Git Tree:** Zero source files modified, zero commits made, zero pushes, zero PRs/issues created. Only the untracked `planning/` directory (13 deliverables) was created inside `/home/antigravity/yuno7777/loom/planning/`. *(Note: `cargo build`/`test` generated gitignored `target/`, and `frontend/npm ci` generated gitignored `frontend/node_modules/` and `frontend/dist/`.)*
-- **Artifacts Persisted in Dual Locations:**
-  1. Primary Workspace: `/home/antigravity/yuno7777/loom/planning/` (all 13 required files).
-  2. Artifact Storage Mirror + Portable Export: `/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/39175fd2-67bf-4545-881b-dcdd17fdfdd1/planning/` and `loom_planning_export.tar.gz`.
-  3. Reproducible Audit Scratch Scripts (preserved in artifact scratch dir):
-     - `scratch/audit_repro_bench.py` (live reproduction of all 6 P0/P1 data-plane bugs)
-     - `scratch/bench_go.go` (compiled Go keep-alive load generator + mock brain)
-
----
-
-## 2. How the Next Agent Should Resume (Zero Repeated Audit Needed)
-
-1. **Await User Approval:** Do **not** begin coding until the user approves the roadmap (or selects specific milestones/tasks to start).
-2. **Read Machine-Readable State First:** Load `planning/TASK_REGISTRY.json` (94 tasks, all currently `execution_status: "not_started"`). Filter by `milestone == "M0"` and `priority == "P0"` to pick the initial sprint.
-3. **Follow Exact Execution Order (`planning/MILESTONES.md` & `planning/DEPENDENCY_GRAPH.md`):**
-   - **Sprint 1 (M0 — 6 Quick-Win P0 Tasks):** `LOOM-OSS-001`, `LOOM-RUST-004`, `LOOM-SEC-002`, `LOOM-ML-002`, `LOOM-EVAL-001`, `LOOM-SEC-005`.
-   - **Sprint 2 (M1a — 12 Data-Plane P0 Tasks):** `LOOM-RUST-001`, `LOOM-RUST-002`, `LOOM-RUST-003`, `LOOM-SEC-001`, `LOOM-SEC-003`, `LOOM-SEC-004`, `LOOM-SEC-006`, `LOOM-CACHE-001`, `LOOM-CACHE-002`, `LOOM-REL-001`, `LOOM-REL-002`, `LOOM-COST-001` (followed by `LOOM-ML-001` as the 19th P0 item at M3 entry).
-   - **Verification Gate After M1a:** Re-run `scratch/audit_repro_bench.py` against the rebuilt release `loom-proxy` — all 6 bug probes must flip from reproduced (`true`/broken) to fixed (`false`/safe), and add permanent `wiremock` integration tests in `rust/loom-proxy/tests/proxy_integration.rs` covering each one.
-4. **Update Status Live:** As each task completes, update `execution_status` (`not_started` -> `in_progress` -> `completed` | `blocked`) and `verification_status` in `planning/TASK_REGISTRY.json`.
+| Milestone | Commit SHA | Summary |
+| :--- | :--- | :--- |
+| **M0** | `8a42a4a` | MIT `LICENSE`, UTF-8 `expand_env_vars` fix, Gemini `ChoiceQuestion`/`NoulAnswer`/multimodal fixes, `loom_eval` under-routing & calibration fixes, test-hook gating |
+| **M1a** | `2a0d4b1` | Closed all 12 data-plane P0 correctness, streaming, cache isolation, safe-default poisoning, and gateway auth defects |
+| **M1b** | `33f2eb3` | Lock-free `AtomicU64` sliding-window circuit breaker, token-bucket `RetryBudget`, deadlines/timeouts, graceful `SIGTERM` drain, 413/503 admission control, zero-clone hot path |
+| **M2** | `ead8091` | Real multi-provider adapters (OpenAI-compat, Anthropic, Gemini), P2C+EWMA load balancer, capability enforcement, 5-component `CostLedger`, tenant budgets/RPM/TPM, SSRF guard, key lifecycle, `/v1/models\|embeddings\|responses` |
+| **M3** | `b792fa5` | Fast-First INT8 Stage-1 router (`0.89 ms` p95), temperature-scaled conformal escalation, multilingual safety overhaul (`100%` recall / `0%` benign FPR), routing cache, shadow mode, embedded Rust router |
+| **M4** | `10422fa` | L1 TinyLFU (`moka`) + 1-RTT pipelined LZ4 Redis L2, 64-way single-flight coalescing, hierarchical prefix caching, provider prompt-cache injection, HRW KV affinity, vLLM/SGLang/Ollama GPU probes, multi-turn hysteresis |
+| **M5** | `b44407d` | Chaos v2 deterministic fault platform, un-leaked 150-prompt OOD benchmark + 40-prompt safety set + RouterBench adapter + 1,000-resample 95% CIs + AUQCC Pareto suite, compiled Go keep-alive loadgen, CI quality gate |
+| **M6** | `a719482` | `ArcSwap` YAML hot reload (`POST /admin/reload`, `SIGHUP`), stripped LTO release profile, BPE tokenizer + break-even economics CLI, O(1) tenant cache purge + header privacy, egress redaction + tool-output quarantine, JSONL billing sink, standalone `<5 MB` `loom-sdk`, lean CPU vs GPU Docker builds, W3C `traceparent` + OTel GenAI, Grafana UID fix, upgraded live Astryx Console with Dry-Run explainability |
+| **M7** | `3f886a1` | Azure OpenAI, AWS Bedrock Converse (pure-Rust SigV4), Google Vertex AI adapters, TLS/mTLS loader, `X-Loom-Internal-Token` proxy↔brain auth, optional Redis distributed replica sync, Kubernetes Helm chart, Prometheus SLO alerts, `deny.toml` + CycloneDX 1.5 SBOM, SRE runbooks, automated DR failover drill, JS/TS guide, OSS contributor templates |
+| **M8** | `001b016` | Opt-in budget-bounded hedged requests (`LOOM-REL-007`), opt-in guardrailed semantic cache (`LOOM-CACHE-008`), and 5 reproducible ML research tracks (`aci_conformal`, `contextual_bandit`, `speculative_cascade`, `lagrangian_router`, `distill_student` -> `bench/results/research/`) |
 
 ---
 
-## 3. Open Decisions Requiring User Confirmation Before Implementation
+## 2. Final Verification Matrix (All Passing)
 
-1. **Roadmap Scope & Priority Approval:** Confirm whether to execute sequentially starting with **M0 + M1a (18 P0 fixes) + M3 (`LOOM-ML-001`, 19th P0)**, or run parallel workstreams (e.g., M1 Rust + M3 Fast-First Routing + M6 SDK Split).
-2. **Default Degraded Security Posture (`LOOM-SEC-001`, `LOOM-SEC-007`):** Confirm default behavior when `loom_brain` is unreachable: `permissive_dev` (route `safe_default`, never cache) for zero-key mode vs. `balanced_prod` (in-proxy Rust guard + quarantine/no-tools) for production config.
-3. **Target Provider Priority (`LOOM-PROVIDER-002`):** Confirm initial native adapter set: OpenAI-compatible (OpenAI, Groq, vLLM, SGLang, Ollama, llama.cpp) + Anthropic Messages + Google Gemini.
-4. **Authorized Live Evaluation (`LOOM-EVAL-005`):** Confirm whether/when to provide an authorized `GEMINI_API_KEY` or cloud GPU instance for live `gemini-decision-1` and `Laya` GPU benchmarks (otherwise keep 100% zero-key offline + public cached `RouterBench`/`LLMRouterBench` datasets).
-5. **License & Git Workflow:** Confirm MIT license text/copyright holder for `LOOM-OSS-001` (`LICENSE`) and whether future implementation work should land on feature branches with PRs against `main`.
+| Subsystem | Verification Command | Result |
+| :--- | :--- | :---: |
+| **Rust Data Plane & Mock** | `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` | **PASS — 78 / 78 tests, 0 warnings** |
+| **Release Binaries (LTO+Strip)** | `cargo build --workspace --release` | **PASS — `loom-proxy` 9.1 MB, `mock-upstream` 3.1 MB** |
+| **Python Control Plane, SDK, Eval & Research** | `ruff check python scripts/*.py && pytest -m "not slow_download" python/tests` | **PASS — 45 / 45 tests, 0 lint errors** |
+| **Standalone `loom-sdk` Wheel** | `uv build --wheel sdk/` | **PASS — `loom_sdk-0.2.0` (`httpx` + `pydantic` only, zero ML deps)** |
+| **OOD Eval & Safety CI Gate** | `python -m loom_eval.ci_gate` | **PASS — 95.33% OOD acc, 0.0% severe under-route, 100% safety recall / 0% FPR** |
+| **Live Release Benchmarks (Redis 7 + Go Loadgen)** | `bench/run_load_test.py` (`bench/results/benchmark_v2_release.json`) | **PASS — 21,394 cached RPS (19.12 MB RSS), 648 uncached RPS (22.76 MB brain RSS), 0 truncated SSE, 91.1% Zipf upstream avoidance** |
+| **Automated DR Failover Drill** | `python3 scripts/dr_drill.py` (release binaries) | **PASS — 4 / 4 drills (failover, degraded edge defense, bad-reload 422, purge + revoke 401)** |
+| **Operations Console (React 19 + Astryx)** | `(cd frontend && npm run build && npx astryx doctor && npm audit --omit=dev --audit-level=high)` | **PASS — 25/25 Astryx checks clean, 0 prod CVEs** |
+| **Containers & Supply Chain** | `docker compose -f deploy/docker-compose.yml config --quiet` & `scripts/generate_sbom.py` | **PASS — Compose valid, 250-component CycloneDX 1.5 SBOM, all non-root Dockerfiles** |
 
 ---
 
-## 4. Deliverable Inventory (All 13 Required Files)
+## 3. Remaining External Blocker (Honestly Recorded)
 
-| File | Purpose |
-| :--- | :--- |
-| `planning/LOOM_AUDIT.md` | Executive principal audit synthesis, maturity scores, busted myths, top 15 improvements |
-| `planning/ARCHITECTURE_CURRENT.md` | Ground-truth implemented architecture & line-referenced status matrix |
-| `planning/ARCHITECTURE_TARGET.md` | Production-grade, lightweight target architecture & explicit non-goals |
-| `planning/SECURITY_AUDIT.md` | Threat model, 8 confirmed/reproduced security defects, degraded-mode policy matrix |
-| `planning/COMPETITIVE_ANALYSIS.md` | Late-2026 landscape (LiteLLM, Bifrost, Portkey, Agent Router, agentgateway, OpenRouter, RouteLLM, vLLM/SGLang) |
-| `planning/BENCHMARK_BASELINE.md` | Repo artifact audit, independent 4-vCPU Linux measurements, empirical probes, unit-economics model |
-| `planning/RESEARCH_ROADMAP.md` | Routing ML diagnosis, candidate comparison, 5 testable hypotheses (H1–H5) & experimental protocol |
-| `planning/ENGINEERING_BACKLOG.md` | Exhaustive human-readable specification of all 94 tasks with all 16 required fields |
-| `planning/TASK_REGISTRY.json` | Machine-readable canonical JSON registry of all 94 tasks (validated schema & DAG integrity) |
-| `planning/MILESTONES.md` | Revised M0–M8 sequence, exit gates, quick wins, and explicitly rejected/deferred ideas |
-| `planning/DEPENDENCY_GRAPH.md` | Milestone & task-level Mermaid DAGs, critical path, and 5 parallel workstreams |
-| `planning/ENVIRONMENT_REPORT.md` | Cloud VM hardware/toolchain telemetry, CI verification status, and environmental blockers |
-| `planning/SESSION_HANDOFF.md` | Zero-context-loss resume runbook and open user decisions |
+- **`LOOM-EVAL-005` (`blocked`):** Live paid-API + GPU comparison (`gemini-decision-1` live API, Laya 421M on GPU, OpenAI/Anthropic/Gemini downstream answer grading) remains blocked strictly on user-authorized paid API keys and GPU hardware. The opt-in harness (`python/loom_eval/live_study.py`) is implemented and verified in `--dry-run` mode with explicit `--confirm-paid-api` budget guardrails.
+
+---
+
+## 4. Next Steps for the Maintainer
+
+All work is cleanly committed on local branch `feat/loom-v2` with `main` untouched (`2a69a333e0912cd8d2e6d6691bfe7683634a1984`) and zero pushes or GitHub mutations performed. When ready to publish:
+
+```bash
+git checkout feat/loom-v2
+git push -u origin feat/loom-v2
+# Open a Pull Request into main via GitHub UI or `gh pr create`
+```
