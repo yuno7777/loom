@@ -2,6 +2,37 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::auth::{default_cors_origins, AuthConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradedSecurityMode {
+    #[default]
+    PermissiveDev,
+    BalancedProd,
+    StrictRegulated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalizationMode {
+    #[default]
+    Strict,
+    TrimOuter,
+}
+
+fn default_max_entry_bytes() -> usize {
+    2 * 1024 * 1024 // 2 MiB
+}
+
+fn default_safety_epoch() -> String {
+    "1".to_string()
+}
+
+fn default_half_open_timeout_ms() -> u64 {
+    30_000
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CascadePolicy {
     pub local_confidence_threshold: f64,
@@ -9,6 +40,8 @@ pub struct CascadePolicy {
     pub safe_default_tier: String,
     pub block_on_prompt_injection: bool,
     pub injection_probability_threshold: f64,
+    #[serde(default)]
+    pub degraded_security_mode: DegradedSecurityMode,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -17,6 +50,14 @@ pub struct CachePolicy {
     pub ttl_seconds: u64,
     pub prefix_window_messages: usize,
     pub bypass_header: String,
+    #[serde(default)]
+    pub canonicalization: CanonicalizationMode,
+    #[serde(default)]
+    pub cache_stochastic: bool,
+    #[serde(default = "default_max_entry_bytes")]
+    pub max_entry_bytes: usize,
+    #[serde(default = "default_safety_epoch")]
+    pub safety_policy_epoch: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -24,6 +65,8 @@ pub struct CircuitBreakerPolicy {
     pub failure_threshold: u32,
     pub recovery_timeout_ms: u64,
     pub half_open_max_probes: u32,
+    #[serde(default = "default_half_open_timeout_ms")]
+    pub half_open_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -121,21 +164,27 @@ impl RoutingPolicy {
             version: "1.0".to_string(),
             cascade: CascadePolicy {
                 local_confidence_threshold: 0.85,
-                brain_timeout_ms: 1500,
+                brain_timeout_ms: 5000,
                 safe_default_tier: "local_medium".to_string(),
                 block_on_prompt_injection: true,
                 injection_probability_threshold: 0.80,
+                degraded_security_mode: DegradedSecurityMode::PermissiveDev,
             },
             cache: CachePolicy {
                 enabled: true,
                 ttl_seconds: 3600,
                 prefix_window_messages: 4,
                 bypass_header: "X-Loom-Cache-Bypass".to_string(),
+                canonicalization: CanonicalizationMode::Strict,
+                cache_stochastic: false,
+                max_entry_bytes: default_max_entry_bytes(),
+                safety_policy_epoch: default_safety_epoch(),
             },
             circuit_breaker: CircuitBreakerPolicy {
                 failure_threshold: 5,
                 recovery_timeout_ms: 15000,
                 half_open_max_probes: 2,
+                half_open_timeout_ms: default_half_open_timeout_ms(),
             },
             tiers,
             baseline_tier: "frontier_reasoning".to_string(),
@@ -184,6 +233,8 @@ pub struct ProxyConfig {
     pub redis_url: Option<String>,
     pub policy: RoutingPolicy,
     pub allow_test_hooks: bool,
+    pub auth: AuthConfig,
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl ProxyConfig {
@@ -206,6 +257,16 @@ impl ProxyConfig {
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let auth = AuthConfig::from_env();
+        let cors_allowed_origins = std::env::var("LOOM_CORS_ALLOWED_ORIGINS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(default_cors_origins);
 
         let policy = match RoutingPolicy::from_file(&policy_path) {
             Ok(p) => p,
@@ -221,6 +282,8 @@ impl ProxyConfig {
             redis_url,
             policy,
             allow_test_hooks,
+            auth,
+            cors_allowed_origins,
         }
     }
 }
@@ -249,9 +312,6 @@ mod tests {
     #[test]
     fn test_cost_saved_calculation() {
         let policy = RoutingPolicy::fallback_default("http://127.0.0.1:8081");
-        // 1000 prompt tokens + 1000 completion tokens:
-        // frontier = $0.005 + $0.015 = $0.020
-        // local_small = $0.00005 + $0.00010 = $0.00015
         let saved_miss = policy.compute_cost_saved_usd("local_small", false, 1000, 1000);
         assert!((saved_miss - 0.01985).abs() < 1e-9);
         let saved_hit = policy.compute_cost_saved_usd("local_small", true, 1000, 1000);

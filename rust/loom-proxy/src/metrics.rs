@@ -16,6 +16,8 @@ pub struct LoomMetrics {
     pub stale_requests_cancelled_total: IntCounter,
     pub cost_saved_usd_total: Counter,
     pub inflight_requests: IntGauge,
+    pub stream_errors_total: IntCounter,
+    pub provider_auth_errors_total: CounterVec,
 }
 
 impl LoomMetrics {
@@ -37,7 +39,8 @@ impl LoomMetrics {
                 "Loom proxy and routing overhead latency in milliseconds",
             )
             .buckets(vec![
-                0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0,
+                0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0,
+                5000.0,
             ]),
         )
         .expect("proxy_overhead_ms metric");
@@ -102,6 +105,21 @@ impl LoomMetrics {
         )
         .expect("inflight_requests");
 
+        let stream_errors_total = IntCounter::new(
+            "loom_stream_errors_total",
+            "Total mid-stream SSE upstream errors observed after headers committed",
+        )
+        .expect("stream_errors_total");
+
+        let provider_auth_errors_total = CounterVec::new(
+            Opts::new(
+                "loom_provider_auth_errors_total",
+                "Total upstream 401/403 authentication or authorization errors",
+            ),
+            &["tier", "status_code"],
+        )
+        .expect("provider_auth_errors_total");
+
         registry.register(Box::new(requests_total.clone())).unwrap();
         registry
             .register(Box::new(proxy_overhead_ms.clone()))
@@ -131,6 +149,12 @@ impl LoomMetrics {
         registry
             .register(Box::new(inflight_requests.clone()))
             .unwrap();
+        registry
+            .register(Box::new(stream_errors_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(provider_auth_errors_total.clone()))
+            .unwrap();
 
         Self {
             registry,
@@ -145,6 +169,8 @@ impl LoomMetrics {
             stale_requests_cancelled_total,
             cost_saved_usd_total,
             inflight_requests,
+            stream_errors_total,
+            provider_auth_errors_total,
         }
     }
 

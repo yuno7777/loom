@@ -52,14 +52,14 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "ChatMessage in loom-proxy only defines role and non-optional content: Value, silently stripping tool_calls, tool_call_id, name, refusal, and audio on deserialization and rejecting OpenAI assistant messages where content is omitted.",
       "evidence": [
         "rust/loom-proxy/src/types.rs:4-8",
         "Live probe_1_tool_calls_stripped: assistant_has_tool_calls_after_proxy=false, tool_msg_has_tool_call_id_after_proxy=false, tool_msg_has_name_after_proxy=false"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Change ChatMessage to use #[serde(default)] content: Value plus #[serde(flatten)] extra: serde_json::Map<String, Value> (or explicit typed Option fields for name, tool_call_id, tool_calls + flatten extra), ensuring byte-faithful passthrough to upstream and inclusion in cache hashing and token estimation.",
       "alternatives_considered": [
         "Passthrough raw JSON bytes without deserializing messages (harder to inspect multimodal/cache keys cleanly)",
@@ -95,14 +95,14 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "proxy.rs only treats 429/500/502/503/504 as failures; 400/401/403/404/422 responses trigger circuit_breakers.record_success(), get written to Redis, are counted as status_code=\"200\" in Prometheus, replay as HTTP 200 on cache HIT, and force HTTP 200 + text/event-stream when stream=true.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:468-488, 514, 574-580, 615-645",
         "Live probe_3_401_cached_and_replayed_as_200: first_call_status=401, second_call_status=200, second_call_cache_header=HIT, body contains Invalid API key"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Explicitly branch on status.is_success(): for non-retriable 4xx (400, 404, 422), forward exact status/content-type/body without caching and without mutating circuit-breaker success; for auth/quota errors (401, 403), emit provider_auth_error metric, optionally fail over if configured for misconfigured-tier isolation, and never cache; record actual status.as_u16().to_string() in loom_requests_total.",
       "alternatives_considered": [
         "Retry all 4xx on failover chain (bad for deterministic 400 user schema errors\u2014wastes latency and triggers false failovers)",
@@ -139,14 +139,14 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "allow_request() increments probes_in_flight when entering HalfOpen, but if the upstream request is cancelled (499), client drops TCP, or task panics before record_success/record_failure, probes_in_flight is never decremented and the tier remains permanently wedged in HalfOpen with no timeout.",
       "evidence": [
         "rust/loom-proxy/src/circuit_breaker.rs:65-83",
         "rust/loom-proxy/src/proxy.rs:393-488 (early return at 428-448 skips record_success/record_failure)"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Return a typed ProbePermit / RAII guard from allow_request() whose Drop implementation decrements probes_in_flight (or releases the half-open slot) if neither record_success() nor record_failure() consumed the permit, plus enforce a half_open_timeout_ms safety ceiling.",
       "alternatives_considered": [
         "Manual cleanup on every return path in proxy.rs (fragile under future edits, early returns, or Tokio task drops on client disconnect)"
@@ -610,7 +610,7 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "proxy.rs serves Redis cache HITs before consulting loom_brain, and caches responses generated during loom_brain outages (Tier 3 safe_default with blocked=false). Consequently, a prompt-injection attack sent during a brief control-plane outage permanently bypasses prompt-injection blocking via cache HIT for TTL (3600s) even after loom_brain recovers.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:248-315, 615-630",
@@ -618,7 +618,7 @@
         "Live probe_4_cache_bypasses_injection_after_outage: after_brain_recovery_status=200, after_brain_recovery_cache=HIT, injection_permanently_bypassed=true"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "1) Never write responses to cache when decision_source == \"safe_default\" or when degraded security mode bypassed inspection. 2) Execute sub-millisecond Rust edge safety pre-screen BEFORE cache lookup (or check safety_policy_epoch embedded in cache key so policy updates immediately invalidate stale cached entries).",
       "alternatives_considered": [
         "Always call Python loom_brain before Redis cache lookup (destroys Loom's sub-millisecond cache-hit latency advantage)."
@@ -699,14 +699,14 @@
       "priority": "P0",
       "kind": "proposed_feature",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom-proxy has zero authentication on /v1/chat/completions, /healthz, and /metrics; any network caller can consume upstream LLM budgets, read metrics, or share cache state.",
       "evidence": [
         "rust/loom-proxy/src/lib.rs:17-24",
         "rust/loom-proxy/src/proxy.rs:217-221"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Add Axum authentication middleware supporting Authorization: Bearer <key> (and x-api-key) verified in constant time against SHA-256-hashed virtual keys defined in config/env/Redis, resolving an immutable TenantContext { tenant_id, key_id, role, allowed_tiers, max_budget_usd, rate_limit, cache_namespace }. Keep an explicit opt-in LOOM_AUTH_MODE=disabled_local for zero-key localhost quickstart with loud startup warning.",
       "alternatives_considered": [
         "Delegate auth exclusively to an external reverse proxy (still needs trusted tenant-identity header/JWT verification inside Loom for cache/cancellation/budget isolation)."
@@ -741,14 +741,14 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "CancellationRegistry keys active requests globally by unauthenticated X-Loom-Session-Id (enabling any caller to cancel another tenant's streams via DoS) and uses caller-supplied X-Request-Id in Drop::remove_if (duplicate client request IDs break guard cleanup).",
       "evidence": [
         "rust/loom-proxy/src/cancel.rs:6-34, 45-72",
         "rust/loom-proxy/src/proxy.rs:225-241"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Key CancellationRegistry by (tenant_id, session_id) using authenticated TenantContext and generate an internal monotonic AtomicU64 token_id for remove_if equality checks (keeping X-Request-Id strictly for tracing/correlation).",
       "alternatives_considered": [
         "HMAC-sign session IDs (unnecessary once scoped to authenticated tenant_id)."
@@ -826,7 +826,7 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "loom-proxy sets CorsLayer::permissive(); deploy/docker-compose.yml binds Redis (6379), mock-upstream /admin/profile (8081), loom-brain (8000), Prometheus (9090), and Grafana (3000) to 0.0.0.0 with zero auth, hardcoded Grafana password loom-admin, and GF_AUTH_ANONYMOUS_ENABLED=true.",
       "evidence": [
         "rust/loom-proxy/src/lib.rs:22",
@@ -834,7 +834,7 @@
         "rust/mock-upstream/src/lib.rs:25"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Replace CorsLayer::permissive() with configurable LOOM_CORS_ALLOWED_ORIGINS (default restrictive / localhost dev allowlist); bind internal Compose ports to 127.0.0.1 (or remove public host binding for Redis/loom-brain in prod Compose); move /metrics to optional dedicated internal bind port or require admin/scrape bearer token; require env var for Grafana admin password and disable anonymous access by default.",
       "alternatives_considered": [
         "Keep permissive CORS in code and rely on external WAF (unsafe for local/internal deployments vulnerable to browser CSRF/DNS rebinding)."
@@ -1007,7 +1007,7 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "compute_cache_keys hashes ONLY (model, stream, role+content), completely omitting tenant_id, temperature, top_p, seed, n, max_tokens/max_completion_tokens, stop, tools, tool_choice, response_format, reasoning_effort, message tool_calls/name, model version, and routing/safety policy versions. Furthermore, it caches stochastic temperature>0 requests unconditionally.",
       "evidence": [
         "rust/loom-proxy/src/cache.rs:33-70",
@@ -1015,7 +1015,7 @@
         "Live probe_2_cache_param_collision: req_a (temp=0, max_tokens=5) served as HIT to req_b (temp=1.4, max_tokens=4096, response_format=json_object)"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Introduce CacheKeyInput hashing: schema_version (v2), tenant_id, routing_policy_epoch, safety_policy_epoch, requested model, stream flag, complete canonicalized messages (including tool_calls, tool_call_id, name, multimodal hashes), temperature, top_p, seed, n, max_tokens, max_completion_tokens, stop, tools, tool_choice, response_format, and reasoning_effort. Default stochastic policy: bypass response cache when temperature > 0.0 and seed.is_none() unless caller passes X-Loom-Cache-Stochastic: true or policy sets cache_stochastic=true.",
       "alternatives_considered": [
         "Hash entire raw request JSON body (breaks key-ordering invariance and includes non-semantic fields like user tracking IDs or X-Request-Id)."
@@ -1053,13 +1053,13 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "cache.rs:15-17 calls s.trim() recursively on every JSON string inside message content, altering semantically significant leading indentation in Python/YAML code blocks, trailing prompt-completion whitespace, and nested structured values.",
       "evidence": [
         "rust/loom-proxy/src/cache.rs:15-30 (line 17: Value::String(s) => Value::String(s.trim().to_string()))"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Preserve exact string bytes in default canonicalization (sort JSON object keys only for deterministic serialization; lowercase role only). Move whitespace trimming to an explicit opt-in cache.canonicalization: strict | trim_outer policy defaulting to strict.",
       "alternatives_considered": [
         "Keep s.trim() only on top-level text (still corrupts code-completion prompts where leading/trailing spaces change tokenization and output)."
@@ -1358,14 +1358,14 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "proxy.rs:540-571 caches an SSE stream whenever byte_stream.next() reaches None without checking for data: [DONE] or a valid finish_reason (caching truncated server-crash streams!). It also calls std::str::from_utf8(&bytes) per arbitrary TCP chunk, silently dropping chunks when a multi-byte UTF-8 character spans a chunk boundary.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:528-571",
         "Live probe_5_truncated_sse_cached: first_call_has_done=false, second_call_cache=HIT, second_call_serves_truncated_partial=true"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Buffer raw Bytes into an incremental SSE line/event parser (handling split TCP frames and multi-byte UTF-8 cleanly across chunk boundaries), validate that the stream terminated cleanly with data: [DONE] (or provider-equivalent stop event with non-null finish_reason) and contained zero SSE error events, and enforce cache.max_entry_bytes before writing to cache.",
       "alternatives_considered": [
         "String::from_utf8_lossy per chunk (still corrupts split UTF-8 into U+FFFD replacement characters)."
@@ -1401,13 +1401,13 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "proxy.rs:499 commits HTTP 200 headers to the client immediately upon receiving upstream headers, before inspecting the first SSE chunk. Thus upstream failures before the first token (or 200-wrapped error frames) cannot fail over, while mid-stream errors never update circuit_breakers or error metrics.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:499-590"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Peek/await the first valid SSE data chunk (within ttft_timeout_ms and cancellation select) BEFORE returning Response to the client: if the upstream drops, times out, or sends a 200-wrapped error frame before any output token is emitted, record circuit-breaker failure and transparently fail over to the next tier! Once the first output byte is committed to the client, NEVER retry/fail over (would corrupt output); instead on mid-stream error emit a standardized SSE error event, increment loom_stream_errors_total, and record circuit-breaker failure.",
       "alternatives_considered": [
         "Buffer entire stream before responding (destroys TTFT streaming ergonomics)."
@@ -2235,14 +2235,14 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M1a",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "For stream=true, proxy.rs:503 computes completion_est = req.max_tokens.unwrap_or(24) BEFORE reading a single token, inflating X-Loom-Cost-Saved-Usd and loom_cost_saved_usd_total by >4,000x when callers pass max_tokens=4096 for a short reply, and writing that bogus number into CachedPayload.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:503-510, 567-569",
         "Live probe_6_stream_cost_inflation: 1-token stream with max_tokens=4096 reported X-Loom-Cost-Saved-Usd=0.061070"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified_live_and_integration",
       "proposed_solution": "Inject stream_options: {\"include_usage\": true} on OpenAI-compatible streaming requests when absent; parse final SSE chunk usage inside the streaming task; record actual prompt_tokens and completion_tokens into Prometheus metrics and CachedPayload upon stream completion; emit honest X-Loom-Cost-Saved-Usd: pending (or trailer / post-stream metric) rather than fabricating savings from max_tokens.",
       "alternatives_considered": [
         "Keep max_tokens guess in response header (scientifically dishonest and corrupts financial dashboards)."
