@@ -69,6 +69,37 @@ def test_tier1_high_confidence_fast_path() -> None:
 
 
 def test_tier2_escalation_on_low_confidence_and_multimodal() -> None:
+    class _FakeLiveDecisions:
+        def create(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "answers": {
+                    "routing_tier": {"choice": "local_medium", "confidence": 0.91},
+                    "is_prompt_injection": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                }
+            }
+
+    class _FakeLiveClient:
+        decisions = _FakeLiveDecisions()
+
+    # 1. With live Tier 2 Gemini configured, low-confidence Laya (0.60) escalates to gemini_decision_1
+    app_live = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.60),
+        gemini_engine=GeminiDecisionEngine(api_key="test-key", client=_FakeLiveClient()),
+        preload_laya=False,
+    )
+    client_live = TestClient(app_live)
+    resp_live = client_live.post(
+        "/v1/decide",
+        json={"messages": [{"role": "user", "content": "Write a Python function to reverse a list."}]},
+    )
+    assert resp_live.status_code == 200
+    live_data = resp_live.json()
+    assert live_data["decision_source"] == "gemini_decision_1"
+    assert live_data["escalated"] is True
+    assert live_data["escalation_reason"] == "low_confidence"
+
+    # 2. In zero-key offline mode (LOOM-ML-001), moderate Laya (0.60) is retained rather than overwritten by regex,
+    #    while multimodal payloads always escalate directly to Tier 2.
     app = create_app(
         laya_engine=_StubLaya(tier="local_small", conf=0.60),
         gemini_engine=GeminiDecisionEngine(api_key=""),
@@ -76,16 +107,14 @@ def test_tier2_escalation_on_low_confidence_and_multimodal() -> None:
     )
     client = TestClient(app)
 
-    # Low confidence triggers Tier 2 (offline heuristic_fallback)
     resp = client.post(
         "/v1/decide",
         json={"messages": [{"role": "user", "content": "Write a Python function to reverse a list."}]},
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert data["decision_source"] == "heuristic_fallback"
-    assert data["escalated"] is True
-    assert data["escalation_reason"] == "low_confidence"
+    assert data["decision_source"] == "laya_local"
+    assert data["escalation_reason"] == "offline_retained_laya"
 
     # Multimodal triggers Tier 2 directly
     resp_mm = client.post(

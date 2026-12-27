@@ -489,6 +489,7 @@ pub struct ProxyConfig {
     pub policy: RoutingPolicy,
     pub allow_test_hooks: bool,
     pub allow_private_upstreams: bool,
+    pub embedded_router: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
@@ -517,6 +518,10 @@ impl ProxyConfig {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
         let ssrf_strict = std::env::var("LOOM_SSRF_STRICT")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let embedded_router = std::env::var("LOOM_EMBEDDED_ROUTER")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
@@ -558,6 +563,7 @@ impl ProxyConfig {
             policy,
             allow_test_hooks,
             allow_private_upstreams: !ssrf_strict,
+            embedded_router,
             auth,
             cors_allowed_origins,
             max_body_bytes,

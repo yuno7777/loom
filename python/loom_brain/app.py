@@ -1,7 +1,8 @@
-"""FastAPI control-plane service for Loom (`loom_brain`)."""
+"""FastAPI control-plane service for Loom (`loom_brain`) with non-blocking startup preload & shadow telemetry."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import AsyncIterator
@@ -10,7 +11,8 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 
-from loom_brain.cascade import DecisionCascade
+from loom_brain.cascade import DecisionCascade, load_unified_cascade_config
+from loom_brain.fast_router import FastStage1Router
 from loom_brain.gemini_engine import GeminiDecisionEngine
 from loom_brain.laya_engine import LayaEngine
 from loom_brain.schemas import DecideRequest, DecideResponse
@@ -26,27 +28,56 @@ def create_app(
     laya_engine: LayaEngine | None = None,
     gemini_engine: GeminiDecisionEngine | None = None,
     preload_laya: bool = True,
+    routing_mode: str | None = None,
 ) -> FastAPI:
+    cfg = load_unified_cascade_config()
     laya_inst = laya_engine or LayaEngine()
-    gemini_inst = gemini_engine or GeminiDecisionEngine()
-    cascade = DecisionCascade(laya_engine=laya_inst, gemini_engine=gemini_inst)
+    gemini_inst = gemini_engine or GeminiDecisionEngine(
+        injection_threshold=cfg.injection_threshold
+    )
+    fast_router = FastStage1Router()
+    cascade = DecisionCascade(
+        laya_engine=laya_inst,
+        gemini_engine=gemini_inst,
+        fast_router=fast_router,
+        routing_mode=routing_mode,
+        config=cfg,
+    )
+
+    preload_task: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if preload_laya and not laya_inst.is_loaded:
-            try:
-                laya_inst.load()
-            except Exception as exc:
-                logger.error("Failed to preload Laya weights at startup: %s", exc)
+        nonlocal preload_task
+        should_preload = (
+            preload_laya
+            and not laya_inst.is_loaded
+            and (
+                cascade.routing_mode == "laya_first"
+                or os.getenv("LOOM_PRELOAD_LAYA", "false").lower() in {"1", "true", "yes"}
+            )
+        )
+        if should_preload:
+            # Non-blocking background preload so /healthz returns 200 and /readyz returns 503 during warmup (LOOM-ML-003)
+            async def _bg_load() -> None:
+                try:
+                    await asyncio.to_thread(laya_inst.load)
+                except Exception as exc:
+                    logger.error("Background Laya preload failed: %s", exc)
+
+            preload_task = asyncio.create_task(_bg_load())
         yield
+        if preload_task is not None and not preload_task.done():
+            preload_task.cancel()
 
     app = FastAPI(
         title="Loom Brain Control Plane",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.laya_engine = laya_inst
     app.state.gemini_engine = gemini_inst
+    app.state.fast_router = fast_router
     app.state.cascade = cascade
 
     @app.post("/v1/decide", response_model=DecideResponse)
@@ -57,16 +88,31 @@ def create_app(
     async def healthz() -> dict[str, Any]:
         return {
             "status": "ok",
+            "routing_mode": app.state.cascade.routing_mode,
             "laya_loaded": app.state.laya_engine.is_loaded,
+            "fast_router_ready": True,
             "gemini_configured": app.state.gemini_engine.is_configured,
             "device": app.state.laya_engine.device,
+            "routing_cache": {
+                "hits": app.state.cascade.routing_cache.hits,
+                "misses": app.state.cascade.routing_cache.misses,
+            },
         }
 
     @app.get("/readyz")
     async def readyz() -> dict[str, Any]:
-        if not app.state.laya_engine.is_loaded:
+        if app.state.cascade.routing_mode == "laya_first" and not app.state.laya_engine.is_loaded:
             raise HTTPException(status_code=503, detail="Laya model weights not yet loaded")
-        return {"status": "ready", "device": app.state.laya_engine.device}
+        return {
+            "status": "ready",
+            "routing_mode": app.state.cascade.routing_mode,
+            "laya_loaded": app.state.laya_engine.is_loaded,
+            "device": app.state.laya_engine.device,
+        }
+
+    @app.get("/v1/shadow/stats")
+    async def shadow_stats() -> dict[str, Any]:
+        return app.state.cascade.shadow_tracker.snapshot()
 
     return app
 

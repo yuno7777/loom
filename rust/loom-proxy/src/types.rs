@@ -161,13 +161,25 @@ impl ChatCompletionRequest {
     }
 }
 
-/// Zero-clone borrowed control-plane decision request (LOOM-RUST-009).
+/// Structured request metadata sent to `loom_brain` for structural routing features (LOOM-ML-008).
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingMetadata<'a> {
+    pub estimated_prompt_tokens: u64,
+    pub turn_count: usize,
+    pub tool_count: usize,
+    pub has_response_format_schema: bool,
+    pub multimodal_types: Vec<&'static str>,
+    pub requested_model: &'a str,
+}
+
+/// Zero-clone borrowed control-plane decision request (LOOM-RUST-009, LOOM-ML-008).
 #[derive(Serialize)]
 pub struct BorrowedBrainDecideRequest<'a> {
     pub messages: &'a [ChatMessage],
     pub has_multimodal: bool,
     pub request_id: &'a str,
     pub force_low_confidence: bool,
+    pub metadata: RoutingMetadata<'a>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

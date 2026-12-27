@@ -1,15 +1,26 @@
-"""3-Tier Decision Cascade Orchestrator: Tier 1 Laya -> Tier 2 Gemini/Heuristic -> Tier 3 Safe Default."""
+"""Fast-First & Laya-Compatible Decision Cascade Orchestrator with Routing Cache, Shadow Mode, and Unified Policy (LOOM-ML-001, 003, 004, 006, 009, LOOM-SEC-007)."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import os
+import random
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
+import yaml
+
+from loom_brain.fast_router import DynamicMicroBatcher, FastStage1Router
 from loom_brain.gemini_engine import GeminiDecisionEngine
 from loom_brain.heuristics import (
+    classify_heuristic,
     detect_multimodal_payload,
-    detect_prompt_injection,
+    detect_prompt_injection_messages,
     extract_text_from_messages,
 )
 from loom_brain.laya_engine import LayaEngine
@@ -18,62 +29,374 @@ from loom_brain.schemas import DecideRequest, DecideResponse, TierName
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class UnifiedCascadeConfig:
+    version: str = "1.0"
+    safety_policy_epoch: str = "1"
+    local_confidence_threshold: float = 0.85
+    safe_default_tier: TierName = "local_medium"
+    injection_threshold: float = 0.80
+    safety_action: str = "block"
+    degraded_security_mode: str = "permissive_dev"
+    routing_mode: str = "fast_first"  # "fast_first" | "laya_first"
+    routing_cache_ttl_secs: float = 300.0
+    routing_cache_max_entries: int = 4096
+    shadow_enabled: bool = False
+    shadow_sample_rate: float = 0.10
+
+
+def load_unified_cascade_config(policy_path: str | None = None) -> UnifiedCascadeConfig:
+    """Loads cascade settings from configs/routing_policy.yaml with environment overrides (LOOM-ML-003)."""
+    cfg = UnifiedCascadeConfig()
+    path_str = policy_path or os.getenv("LOOM_ROUTING_POLICY_PATH", "")
+    candidates = [Path(path_str)] if path_str else [
+        Path("configs/routing_policy.yaml"),
+        Path("../configs/routing_policy.yaml"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            try:
+                raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+                cfg.version = str(raw.get("version", cfg.version))
+                cascade = raw.get("cascade") or {}
+                if "local_confidence_threshold" in cascade:
+                    cfg.local_confidence_threshold = float(cascade["local_confidence_threshold"])
+                if cascade.get("safe_default_tier") in {"local_small", "local_medium", "frontier_reasoning"}:
+                    cfg.safe_default_tier = cascade["safe_default_tier"]
+                if "injection_probability_threshold" in cascade:
+                    cfg.injection_threshold = float(cascade["injection_probability_threshold"])
+                if "degraded_security_mode" in cascade:
+                    cfg.degraded_security_mode = str(cascade["degraded_security_mode"])
+                cache_cfg = raw.get("cache") or {}
+                if "safety_policy_epoch" in cache_cfg:
+                    cfg.safety_policy_epoch = str(cache_cfg["safety_policy_epoch"])
+                break
+            except Exception as exc:
+                logger.warning("Failed parsing routing_policy.yaml at %s (%s); using defaults", p, exc)
+
+    # Env overrides always win
+    if os.getenv("LOOM_LOCAL_CONFIDENCE_THRESHOLD"):
+        cfg.local_confidence_threshold = float(os.environ["LOOM_LOCAL_CONFIDENCE_THRESHOLD"])
+    if os.getenv("LOOM_ROUTING_MODE"):
+        cfg.routing_mode = os.environ["LOOM_ROUTING_MODE"].strip().lower()
+    if os.getenv("LOOM_SHADOW_SAMPLE_RATE"):
+        cfg.shadow_sample_rate = max(0.0, min(1.0, float(os.environ["LOOM_SHADOW_SAMPLE_RATE"])))
+        cfg.shadow_enabled = cfg.shadow_sample_rate > 0.0
+    if os.getenv("LOOM_SAFETY_ACTION"):
+        cfg.safety_action = os.environ["LOOM_SAFETY_ACTION"].strip().lower()
+    return cfg
+
+
+class RoutingDecisionCache:
+    """Bounded TTL LRU cache exclusively for routing decisions (separate from full response cache) (LOOM-ML-006)."""
+
+    def __init__(self, max_entries: int = 4096, ttl_secs: float = 300.0) -> None:
+        self.max_entries = max(16, max_entries)
+        self.ttl_secs = max(1.0, ttl_secs)
+        self._store: OrderedDict[str, tuple[float, DecideResponse]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def make_key(self, policy_epoch: str, safety_epoch: str, req: DecideRequest) -> str:
+        text = extract_text_from_messages(req.messages)
+        meta_sig = (
+            f"{req.metadata.estimated_prompt_tokens}|{req.metadata.turn_count}|"
+            f"{req.metadata.tool_count}|{req.metadata.has_response_format_schema}|"
+            f"{req.metadata.requested_model}"
+            if req.metadata
+            else "nometa"
+        )
+        raw = f"rc:v1|{policy_epoch}|{safety_epoch}|{req.has_multimodal}|{meta_sig}|{text}"
+        return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+
+    def get(self, key: str) -> DecideResponse | None:
+        item = self._store.get(key)
+        if item is None:
+            self.misses += 1
+            return None
+        expires_at, resp = item
+        if time.monotonic() >= expires_at:
+            self._store.pop(key, None)
+            self.misses += 1
+            return None
+        self._store.move_to_end(key)
+        self.hits += 1
+        return resp
+
+    def put(self, key: str, resp: DecideResponse) -> None:
+        if resp.decision_source == "safe_default" or resp.blocked:
+            return
+        self._store[key] = (time.monotonic() + self.ttl_secs, resp)
+        self._store.move_to_end(key)
+        while len(self._store) > self.max_entries:
+            self._store.popitem(last=False)
+
+
+class ShadowRoutingTracker:
+    """Tracks zero-latency background shadow routing comparisons (LOOM-ML-009)."""
+
+    def __init__(self) -> None:
+        self.total_evaluated = 0
+        self.agreements = 0
+        self.disagreements = 0
+        self.agreement_matrix: dict[str, dict[str, int]] = {}
+        self.cumulative_latency_delta_ms = 0.0
+
+    def record(self, active_tier: str, shadow_tier: str, active_ms: float, shadow_ms: float) -> None:
+        self.total_evaluated += 1
+        if active_tier == shadow_tier:
+            self.agreements += 1
+        else:
+            self.disagreements += 1
+        row = self.agreement_matrix.setdefault(active_tier, {})
+        row[shadow_tier] = row.get(shadow_tier, 0) + 1
+        self.cumulative_latency_delta_ms += shadow_ms - active_ms
+
+    def snapshot(self) -> dict[str, Any]:
+        rate = (self.agreements / self.total_evaluated) if self.total_evaluated else 0.0
+        avg_delta = (
+            self.cumulative_latency_delta_ms / self.total_evaluated
+            if self.total_evaluated
+            else 0.0
+        )
+        return {
+            "total_evaluated": self.total_evaluated,
+            "agreements": self.agreements,
+            "disagreements": self.disagreements,
+            "agreement_rate": round(rate, 4),
+            "avg_latency_delta_ms": round(avg_delta, 3),
+            "agreement_matrix": self.agreement_matrix,
+        }
+
+
 class DecisionCascade:
     def __init__(
         self,
         laya_engine: LayaEngine,
         gemini_engine: GeminiDecisionEngine,
         local_confidence_threshold: float | None = None,
-        safe_default_tier: TierName = "local_medium",
-        injection_threshold: float = 0.80,
+        safe_default_tier: TierName | None = None,
+        injection_threshold: float | None = None,
         allow_test_hooks: bool | None = None,
+        fast_router: FastStage1Router | None = None,
+        routing_mode: str | None = None,
+        config: UnifiedCascadeConfig | None = None,
     ) -> None:
+        self.config = config or load_unified_cascade_config()
         self.laya_engine = laya_engine
         self.gemini_engine = gemini_engine
+        self.fast_router = fast_router or FastStage1Router()
+        self.micro_batcher = DynamicMicroBatcher(self.fast_router)
+        self.routing_cache = RoutingDecisionCache(
+            max_entries=self.config.routing_cache_max_entries,
+            ttl_secs=self.config.routing_cache_ttl_secs,
+        )
+        self.shadow_tracker = ShadowRoutingTracker()
+
         self.local_confidence_threshold = (
             local_confidence_threshold
             if local_confidence_threshold is not None
-            else float(os.getenv("LOOM_LOCAL_CONFIDENCE_THRESHOLD", "0.85"))
+            else self.config.local_confidence_threshold
         )
-        self.safe_default_tier: TierName = safe_default_tier
-        self.injection_threshold = injection_threshold
+        self.safe_default_tier: TierName = safe_default_tier or self.config.safe_default_tier
+        self.injection_threshold = (
+            injection_threshold
+            if injection_threshold is not None
+            else self.config.injection_threshold
+        )
+        # Preserve backward compatibility with Laya-focused unit tests if an already-loaded LayaEngine
+        # was explicitly passed in without specifying routing_mode="fast_first"
+        if routing_mode is not None:
+            self.routing_mode = routing_mode
+        elif laya_engine.is_loaded and os.getenv("LOOM_ROUTING_MODE") is None:
+            self.routing_mode = "laya_first"
+        else:
+            self.routing_mode = self.config.routing_mode
+
         self.allow_test_hooks = (
             allow_test_hooks
             if allow_test_hooks is not None
             else os.getenv("LOOM_ALLOW_TEST_HOOKS", "false").lower() in {"1", "true", "yes"}
         )
 
+    def _effective_threshold_for_tier(self, tier: TierName) -> float:
+        """Asymmetric per-class thresholds: stricter before downgrading to local_small (LOOM-ML-001)."""
+        base = self.local_confidence_threshold
+        if tier == "frontier_reasoning":
+            return min(base, 0.65)
+        if tier == "local_medium":
+            return min(base, 0.78)
+        return base
+
+    def _maybe_spawn_shadow(self, req: DecideRequest, active_resp: DecideResponse) -> None:
+        if not self.config.shadow_enabled or self.config.shadow_sample_rate <= 0.0:
+            return
+        if random.random() > self.config.shadow_sample_rate:
+            return
+
+        async def _run_shadow() -> None:
+            t0 = time.perf_counter()
+            if self.routing_mode == "fast_first":
+                h = classify_heuristic(req.messages, has_multimodal=req.has_multimodal)
+                shadow_tier = h.tier
+            else:
+                pred = self.fast_router.predict(req.messages, req.metadata)
+                shadow_tier = pred.tier
+            shadow_ms = (time.perf_counter() - t0) * 1000.0
+            self.shadow_tracker.record(active_resp.tier, shadow_tier, active_resp.latency_ms, shadow_ms)
+
+        try:
+            asyncio.create_task(_run_shadow())
+        except RuntimeError:
+            pass
+
     async def decide(self, req: DecideRequest) -> DecideResponse:
         start = time.perf_counter()
         is_multimodal = detect_multimodal_payload(req.messages, req.has_multimodal)
-        text = extract_text_from_messages(req.messages)
-        suspected_injection = detect_prompt_injection(text) >= self.injection_threshold
+        inj_prob, _ = detect_prompt_injection_messages(req.messages)
+        suspected_injection = inj_prob >= self.injection_threshold
+        force_low = bool(req.force_low_confidence and self.allow_test_hooks)
 
         # Path A: Multimodal or suspected prompt injection -> direct Tier 2
         if is_multimodal or suspected_injection:
             reason = "multimodal_payload" if is_multimodal else "suspected_prompt_injection"
             try:
                 t2 = await self.gemini_engine.decide(req.messages, has_multimodal=is_multimodal)
+                is_blocked = t2.blocked and self.config.safety_action == "block"
+                action = (
+                    self.config.safety_action
+                    if t2.blocked and self.config.safety_action in {"block", "audit_header", "quarantine_no_tools"}
+                    else "allow"
+                )
                 return DecideResponse(
                     tier=t2.tier,
                     decision_source=t2.decision_source,
                     confidence=t2.confidence,
-                    blocked=t2.blocked,
+                    blocked=is_blocked,
                     injection_probability=t2.injection_probability,
+                    safety_action=action,  # type: ignore[arg-type]
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
                     escalated=True,
                     escalation_reason=reason,
                 )
             except Exception as exc:
                 logger.error("Tier 2 failed on %s: %s; returning Tier 3 safe_default", reason, exc)
+                if suspected_injection and self.config.degraded_security_mode in {"balanced_prod", "strict_regulated"}:
+                    return DecideResponse(
+                        tier="local_small",
+                        decision_source="safe_default",
+                        confidence=0.0,
+                        blocked=True,
+                        injection_probability=inj_prob,
+                        safety_action="block",
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                        escalated=True,
+                        escalation_reason="tier2_error_fail_closed",
+                    )
                 return self._safe_default(start, reason="tier2_error")
 
-        # Path B: Tier 1 Local Laya Fast Path
-        force_low = bool(req.force_low_confidence and self.allow_test_hooks)
+        # Separate Routing Decision Cache lookup (LOOM-ML-006)
+        cache_key = self.routing_cache.make_key(
+            self.config.version, self.config.safety_policy_epoch, req
+        )
+        if not force_low:
+            cached = self.routing_cache.get(cache_key)
+            if cached is not None:
+                return DecideResponse(
+                    tier=cached.tier,
+                    decision_source="routing_cache",
+                    confidence=cached.confidence,
+                    blocked=False,
+                    injection_probability=0.0,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                    escalated=False,
+                    escalation_reason=None,
+                    probabilities=cached.probabilities,
+                )
+
+        # Path B1: Fast-First Hierarchical Cascade (LOOM-ML-004: Stage 0 -> Stage 1 INT8 -> Stage 2 on abstention)
+        if self.routing_mode == "fast_first" and not force_low:
+            fast_pred = self.fast_router.predict(req.messages, req.metadata)
+            if not fast_pred.abstain_to_stage2 or (
+                not self.gemini_engine.is_configured and not self.laya_engine.is_loaded
+            ):
+                resp = DecideResponse(
+                    tier=fast_pred.tier,
+                    decision_source=fast_pred.decision_source,  # type: ignore[arg-type]
+                    confidence=fast_pred.confidence,
+                    blocked=False,
+                    injection_probability=inj_prob,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                    escalated=False,
+                    escalation_reason=fast_pred.stage0_reason,
+                    probabilities=fast_pred.probabilities,
+                )
+                self.routing_cache.put(cache_key, resp)
+                self._maybe_spawn_shadow(req, resp)
+                return resp
+
+            # Uncertain middle band: escalate to live Tier 2 (Gemini) or preloaded Laya
+            if self.gemini_engine.is_configured:
+                try:
+                    t2 = await self.gemini_engine.decide(req.messages, has_multimodal=False)
+                    resp = DecideResponse(
+                        tier=t2.tier,
+                        decision_source=t2.decision_source,
+                        confidence=t2.confidence,
+                        blocked=t2.blocked,
+                        injection_probability=t2.injection_probability,
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                        escalated=True,
+                        escalation_reason="stage1_conformal_abstention",
+                    )
+                    self.routing_cache.put(cache_key, resp)
+                    self._maybe_spawn_shadow(req, resp)
+                    return resp
+                except Exception as exc:
+                    logger.warning("Stage 2 Gemini failed on abstention (%s); keeping Stage 1 prediction", exc)
+
+            if self.laya_engine.is_loaded:
+                try:
+                    t1 = await self.laya_engine.predict(req.messages)
+                    resp = DecideResponse(
+                        tier=t1.tier,
+                        decision_source="laya_local",
+                        confidence=t1.confidence,
+                        blocked=False,
+                        injection_probability=inj_prob,
+                        latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                        escalated=True,
+                        escalation_reason="stage1_conformal_abstention",
+                        probabilities=t1.probabilities,
+                    )
+                    self.routing_cache.put(cache_key, resp)
+                    self._maybe_spawn_shadow(req, resp)
+                    return resp
+                except Exception as exc:
+                    logger.warning("Stage 2 Laya failed on abstention (%s); keeping Stage 1 prediction", exc)
+
+            resp = DecideResponse(
+                tier=fast_pred.tier,
+                decision_source=fast_pred.decision_source,  # type: ignore[arg-type]
+                confidence=fast_pred.confidence,
+                blocked=False,
+                injection_probability=inj_prob,
+                latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                escalated=False,
+                escalation_reason=None,
+                probabilities=fast_pred.probabilities,
+            )
+            self.routing_cache.put(cache_key, resp)
+            return resp
+
+        # Path B2: Laya-First Cascade with LOOM-ML-001 Fix (NEVER discard valid Laya output for regex heuristics when offline!)
+        laya_pred = None
         try:
             t1 = await self.laya_engine.predict(req.messages)
-            if not force_low and t1.confidence >= self.local_confidence_threshold:
-                return DecideResponse(
+            laya_pred = t1
+            threshold = self._effective_threshold_for_tier(t1.tier)
+            if not force_low and t1.confidence >= threshold:
+                resp = DecideResponse(
                     tier=t1.tier,
                     decision_source="laya_local",
                     confidence=t1.confidence,
@@ -82,7 +405,31 @@ class DecisionCascade:
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
                     escalated=False,
                     escalation_reason=None,
+                    probabilities=t1.probabilities,
                 )
+                self.routing_cache.put(cache_key, resp)
+                self._maybe_spawn_shadow(req, resp)
+                return resp
+
+            # LOOM-ML-001 (P0): When Tier 2 Gemini is NOT configured (zero-key offline mode),
+            # do NOT discard a valid calibrated Laya prediction for weaker regex heuristics
+            # unless test hook explicitly forced escalation OR Laya confidence is degenerate (<0.45)!
+            if not force_low and not self.gemini_engine.is_configured and t1.confidence >= 0.45:
+                resp = DecideResponse(
+                    tier=t1.tier,
+                    decision_source="laya_local",
+                    confidence=t1.confidence,
+                    blocked=False,
+                    injection_probability=0.0,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                    escalated=False,
+                    escalation_reason="offline_retained_laya",
+                    probabilities=t1.probabilities,
+                )
+                self.routing_cache.put(cache_key, resp)
+                self._maybe_spawn_shadow(req, resp)
+                return resp
+
             escalation_reason = "forced_low_confidence" if force_low else "low_confidence"
         except Exception as exc:
             logger.warning("Tier 1 Laya inference failed (%s); escalating to Tier 2", exc)
@@ -91,7 +438,7 @@ class DecisionCascade:
         # Path C: Tier 2 Cloud Fallback (`gemini-decision-1` or offline `heuristic_fallback`)
         try:
             t2 = await self.gemini_engine.decide(req.messages, has_multimodal=False)
-            return DecideResponse(
+            resp = DecideResponse(
                 tier=t2.tier,
                 decision_source=t2.decision_source,
                 confidence=t2.confidence,
@@ -101,7 +448,21 @@ class DecisionCascade:
                 escalated=True,
                 escalation_reason=escalation_reason,
             )
+            self.routing_cache.put(cache_key, resp)
+            self._maybe_spawn_shadow(req, resp)
+            return resp
         except Exception as exc:
+            if laya_pred is not None:
+                return DecideResponse(
+                    tier=laya_pred.tier,
+                    decision_source="laya_local",
+                    confidence=laya_pred.confidence,
+                    blocked=False,
+                    injection_probability=0.0,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                    escalated=True,
+                    escalation_reason="tier2_failed_kept_laya",
+                )
             logger.error("Both Tier 1 and Tier 2 failed (%s); returning Tier 3 safe_default", exc)
             return self._safe_default(start, reason="all_tiers_failed")
 

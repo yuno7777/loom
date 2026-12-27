@@ -95,6 +95,7 @@ pub struct ProxyState {
     pub budget_ledger: Arc<TenantBudgetLedger>,
     pub metrics: Arc<LoomMetrics>,
     pub allow_test_hooks: bool,
+    pub embedded_router: bool,
     pub auth: AuthConfig,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
@@ -179,6 +180,7 @@ impl ProxyState {
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
             metrics,
             allow_test_hooks: cfg.allow_test_hooks,
+            embedded_router: cfg.embedded_router,
             auth: cfg.auth,
             cors_allowed_origins: cfg.cors_allowed_origins,
             max_body_bytes: cfg.max_body_bytes,
@@ -282,6 +284,7 @@ impl ProxyState {
             budget_ledger: Arc::new(TenantBudgetLedger::new()),
             metrics,
             allow_test_hooks,
+            embedded_router: false,
             auth,
             cors_allowed_origins: default_cors_origins(),
             max_body_bytes,
@@ -1192,51 +1195,58 @@ async fn chat_completions_inner(
         }
     };
 
-    // 3. Control Plane 3-tier decision cascade
+    // 3. Control Plane 3-tier decision cascade (or optional zero-hop embedded Rust router, LOOM-ML-005)
     let decide_start = Instant::now();
     let remaining_for_decide = total_deadline.saturating_duration_since(Instant::now());
-    let mut decision = match state
-        .router_client
-        .decide(
+    let mut decision = if state.embedded_router {
+        crate::fast_router::decide_embedded(
             &req,
-            &request_id,
-            force_low_confidence,
-            remaining_for_decide,
-            &cancel_token,
+            state.policy.cascade.injection_probability_threshold,
         )
-        .await
-    {
-        Ok(d) => d,
-        Err(_) => {
-            let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
-            state
-                .metrics
-                .requests_total
-                .with_label_values(&["cancelled", "safe_default", cache_status, "499"])
-                .inc();
-            let mut resp = openai_error_response(
-                status,
-                "request cancelled by newer session request",
-                "request_cancelled",
-                "request_cancelled",
+    } else {
+        match state
+            .router_client
+            .decide(
+                &req,
                 &request_id,
-            );
-            attach_loom_headers(
-                resp.headers_mut(),
-                LoomHeaders {
-                    cache_status,
-                    tier: "cancelled",
-                    decision_source: "safe_default",
-                    latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
-                    cost_saved_usd: 0.0,
-                    actual_cost_usd: 0.0,
-                    decision_cost_usd: 0.0,
-                    cost_status: "final",
-                    request_id: &request_id,
-                    budget_action: None,
-                },
-            );
-            return resp;
+                force_low_confidence,
+                remaining_for_decide,
+                &cancel_token,
+            )
+            .await
+        {
+            Ok(d) => d,
+            Err(_) => {
+                let status = StatusCode::from_u16(499).unwrap_or(StatusCode::REQUEST_TIMEOUT);
+                state
+                    .metrics
+                    .requests_total
+                    .with_label_values(&["cancelled", "safe_default", cache_status, "499"])
+                    .inc();
+                let mut resp = openai_error_response(
+                    status,
+                    "request cancelled by newer session request",
+                    "request_cancelled",
+                    "request_cancelled",
+                    &request_id,
+                );
+                attach_loom_headers(
+                    resp.headers_mut(),
+                    LoomHeaders {
+                        cache_status,
+                        tier: "cancelled",
+                        decision_source: "safe_default",
+                        latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                        cost_saved_usd: 0.0,
+                        actual_cost_usd: 0.0,
+                        decision_cost_usd: 0.0,
+                        cost_status: "final",
+                        request_id: &request_id,
+                        budget_action: None,
+                    },
+                );
+                return resp;
+            }
         }
     };
     let decision_ms = decide_start.elapsed().as_secs_f64() * 1000.0;

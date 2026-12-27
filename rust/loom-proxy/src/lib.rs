@@ -5,6 +5,7 @@ pub mod circuit_breaker;
 pub mod config;
 pub mod cost;
 pub mod edge_guard;
+pub mod fast_router;
 pub mod metrics;
 pub mod providers;
 pub mod proxy;

@@ -871,7 +871,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Offline injection detector uses 6 English regexes + base64 >=36 chars over ALL message roles (including trusted system prompts!). Empirically evaded by 11/12 realistic attacks (multilingual, leetspeak, zero-width chars, short base64, hex/URL, indirect paraphrase) while triggering 5/5 (100%) benign false positives including apps with defensive system prompts. Failures always fail open.",
       "evidence": [
         "python/loom_brain/heuristics.py:12-19, 82, 93-105, 127-149",
@@ -879,7 +879,7 @@
         "Empirical audit run: Adversarial evasion=11/12 (91.7%), Benign false positives=5/5 (100%)"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified",
       "proposed_solution": "1) Scan ONLY untrusted roles (user, tool) and never the application's trusted system prompt. 2) Add Unicode NFKC normalization, zero-width/bidi/homoglyph stripping, and arbitrary-length base64/hex/URL/ROT13 decoding. 3) Integrate an optional fast multilingual ONNX guard model (e.g., DeBERTa/Prompt-Guard) for Stage 1 before Tier 2 Gemini. 4) Implement configurable degraded_security_mode (permissive_dev, balanced_prod, strict_regulated) and action modes (block, audit_header, quarantine_no_tools). Document clearly that classifiers are defense-in-depth, never a sole security boundary.",
       "alternatives_considered": [
         "Rely solely on expanded regex list (cannot generalize to multilingual or paraphrased indirect injections and worsens false positives)."
@@ -1884,7 +1884,7 @@
       "priority": "P0",
       "kind": "confirmed_defect",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "In bench/results/eval_summary.json, cascade produced bit-for-bit identical accuracy (90.00%), F1 (0.9022), under-route (16.67%), and cost ($1,532.73) as heuristic_only while burning 549 ms p50 / 2,061 ms p95 CPU time running Laya, because Laya's answer_confidence fell below 0.85 and escalated to heuristic_fallback\u2014even discarding Laya's 0% frontier->small under-routing!",
       "evidence": [
         "bench/results/eval_summary.json:25-39 vs 73-87",
@@ -1892,7 +1892,7 @@
         "python/loom_brain/cascade.py:71-103"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified",
       "proposed_solution": "1) Instrument and log per-tier escalation rate and confidence histograms in loom_eval and /v1/decide telemetry. 2) Calibrate Laya's decision probabilities (temperature scaling on held-out calibration split) and support per-class / asymmetric thresholds (lower threshold for escalating UP to frontier_reasoning, higher threshold for downgrading to local_small). 3) When Tier 2 is running offline heuristic fallback (no GEMINI_API_KEY), NEVER overwrite a valid Laya prediction with regex heuristics unless Laya errored or detected safety/multimodal.",
       "alternatives_considered": [
         "Simply lower LOOM_LOCAL_CONFIDENCE_THRESHOLD blindly to 0.50 (uncalibrated; risks under-routing without asymmetric class thresholds)."
@@ -1972,7 +1972,7 @@
       "priority": "P1",
       "kind": "confirmed_defect",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "1) loom_brain never reads configs/routing_policy.yaml (thresholds/safe_default drift silently from loom-proxy). 2) LayaEngine claims thread-safety but uses unbounded asyncio.to_thread with no load lock (concurrent cold requests race to load duplicate 421M models) and no concurrency semaphore (OpenMP CPU thrashing). 3) app.py:38 blocks FastAPI lifespan synchronously, so /healthz and /readyz cannot answer while weights load.",
       "evidence": [
         "python/loom_brain/app.py:25-42",
@@ -1980,7 +1980,7 @@
         "python/loom_brain/laya_engine.py:70, 87-110"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Load cascade policy from LOOM_ROUTING_POLICY_PATH (with env overrides); add threading.Lock around LayaEngine.load() + configurable asyncio.Semaphore(LOOM_MAX_INFERENCE_CONCURRENCY) + torch.set_num_threads tuning; spawn weight preload in a background asyncio task inside lifespan so /healthz returns 200 and /readyz genuinely returns 503 until warmup completes.",
       "alternatives_considered": [
         "Use Gunicorn multi-worker processes (multiplies 1.7 GB Laya RAM footprint by N workers)."
@@ -2015,7 +2015,7 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Running a 421M ModernBERT-large model on CPU for every cache miss adds 502 ms p50 / 1,680 ms p95 / 13,063 ms p99 latency\u2014far slower than many lightweight LLM TTFTs\u2014while heuristics.py alone collapses to 33.3% accuracy on OOD prompts.",
       "evidence": [
         "bench/results/eval_summary.json:41-55 (Laya CPU p50=502ms, p95=1680ms, p99=13063ms)",
@@ -2023,7 +2023,7 @@
         "Empirical 5-fold CV: TF-IDF+LR p50=0.049ms, p95=0.149ms"
       ],
       "confidence": "high",
-      "verification_status": "empirically_reproduced",
+      "verification_status": "verified",
       "proposed_solution": "Invert the decision cascade to Fast-First: Stage 0 (<0.2 ms structural/capability/token-length/explicit-model gates + routing cache) -> Stage 1 (<5\u201310 ms calibrated lightweight CPU classifier: TF-IDF/embedding/small-ONNX with selective abstention) -> Stage 2 (GPU Laya or fixed gemini-decision-1 ONLY for the uncertain middle band, multimodal payloads, or suspected adversarial inputs) -> Stage 3 safe default.",
       "alternatives_considered": [
         "Always run 421M Laya on CPU first (unviable latency and $37/1M CPU compute cost); always call Gemini Decision 1 (violates Zero-Key Offline mode and adds 150\u2013400 ms network RTT to every miss)."
@@ -2061,14 +2061,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "PyTorch CPU inference for 421M ModernBERT-large has massive memory (2+ GB), 4.58 GB CUDA wheel bloat, and 502\u20131,680 ms latency; moreover every cache miss pays an extra localhost HTTP hop to Python.",
       "evidence": [
         "bench/results/eval_summary.json:49-51",
         "python/uv.lock audit: 4.58 GB nvidia-* + 7.16 GB torch wheels"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Export Stage 1 classifier (and optional quantized encoder) to INT8 ONNX Runtime: support (a) lightweight Python onnxruntime backend with dynamic micro-batching (batch window 2\u20135 ms, max batch 16) eliminating PyTorch dependency for CPU deployments, and (b) optional Cargo feature `embedded-onnx` using `ort` + `tokenizers` inside loom-proxy to run Stage 1 in-process with zero Python hop.",
       "alternatives_considered": [
         "Pure Candle Rust port of Laya (higher maintenance burden for custom decision heads compared to standard ONNX Runtime)."
@@ -2104,13 +2104,13 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "When a prompt bypasses the response cache (e.g., temperature>0, stream=true after stream=false, cache bypass, or minor sampling change), loom-proxy re-runs the entire ML decision cascade from scratch even though the optimal model tier is identical.",
       "evidence": [
         "rust/loom-proxy/src/proxy.rs:248-346"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Add a lightweight L1/Redis routing decision cache keyed by blake3(routing_policy_epoch | routing_feature_signature(messages, tools, multimodal)) storing (tier, confidence, decision_source) with short TTL (e.g., 300s)\u2014bypassed when prompt-injection screening is required unless safety_policy_epoch matches.",
       "alternatives_considered": [
         "Reuse full response cache only (misses completely on stochastic temp>0 requests where response cannot be cached but routing tier CAN be cached!)."
@@ -2147,14 +2147,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Loom uses a hardcoded uncalibrated scalar threshold (0.85) across all classes without measuring Expected Calibration Error (ECE) or controlling asymmetric under-routing risk.",
       "evidence": [
         "configs/routing_policy.yaml:3",
         "python/loom_brain/cascade.py:36, 75"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Fit post-hoc temperature scaling + split conformal prediction quantiles on a held-out calibration dataset so operators configure a target under-routing risk tolerance alpha (e.g., alpha=0.03) rather than guessing arbitrary raw confidence cutoffs.",
       "alternatives_considered": [
         "Manual threshold tuning per model (breaks whenever model weights or prompt domain changes)."
@@ -2191,14 +2191,14 @@
       "priority": "P2",
       "kind": "proposed_feature",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "extract_text_from_messages flattens all messages into one string discarding roles, token count, turn depth, tool schema complexity, and structured JSON output requirements\u2014and silently truncates long contexts inside ModernBERT's 512-token window.",
       "evidence": [
         "python/loom_brain/heuristics.py:93-105",
         "python/loom_brain/laya_engine.py:104-106"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Pass rich structured request metadata from loom-proxy to loom_brain (estimated_prompt_tokens, turn_count, tool_count, has_response_format_schema, multimodal_types, last_user_turn vs head+tail smart truncation) so routing models exploit context-length, tool-orchestration, and task-specific complexity signals.",
       "alternatives_considered": [
         "Send entire 128k-token prompt verbatim to loom_brain over HTTP (wastes bandwidth, RAM, and gets truncated at token 512 anyway!)."
@@ -3893,14 +3893,14 @@
       "priority": "P1",
       "kind": "proposed_feature",
       "milestone": "M3",
-      "execution_status": "not_started",
+      "execution_status": "completed",
       "current_problem": "Operators have no safe way to evaluate a new routing model (e.g., distilled ONNX Student or updated confidence thresholds) on live production traffic before letting it control real model selection.",
       "evidence": [
         "python/loom_brain/cascade.py:46-107",
         "rust/loom-proxy/src/router_client.rs:49-94"
       ],
       "confidence": "high",
-      "verification_status": "confirmed_static_audit",
+      "verification_status": "verified",
       "proposed_solution": "Support configuring a `shadow_router` alongside the `active_router` with configurable `shadow_sample_rate` (e.g., 10%): fire shadow evaluation asynchronously (`tokio::spawn` / background task) off the critical response path, logging agreement matrix, latency delta, and counterfactual cost delta to Prometheus + structured logs.",
       "alternatives_considered": [
         "Direct cutover from offline eval only (misses real production prompt-distribution shifts)."
