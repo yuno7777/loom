@@ -144,29 +144,35 @@ impl RoutingPolicy {
 }
 
 /// Expands `${VAR:-default}` and `${VAR}` patterns using current process environment variables.
+/// Uses UTF-8 string slicing so multi-byte characters are preserved losslessly.
 pub fn expand_env_vars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = input[i + 2..].find('}') {
-                let expr = &input[i + 2..i + 2 + end_rel];
-                let val = if let Some((var, default)) = expr.split_once(":-") {
-                    std::env::var(var)
-                        .ok()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| default.to_string())
-                } else {
-                    std::env::var(expr).unwrap_or_default()
-                };
-                out.push_str(&val);
-                i += 2 + end_rel + 1;
-                continue;
-            }
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let Some(start_rel) = rest.find("${") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start_rel]);
+        let after_open = cursor + start_rel + 2;
+        if let Some(end_rel) = input[after_open..].find('}') {
+            let expr = &input[after_open..after_open + end_rel];
+            let val = if let Some((var, default)) = expr.split_once(":-") {
+                std::env::var(var)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| default.to_string())
+            } else {
+                std::env::var(expr).unwrap_or_default()
+            };
+            out.push_str(&val);
+            cursor = after_open + end_rel + 1;
+        } else {
+            // Unclosed `${` — emit verbatim and stop scanning.
+            out.push_str(&input[cursor + start_rel..]);
+            break;
         }
-        out.push(bytes[i] as char);
-        i += 1;
     }
     out
 }
@@ -177,6 +183,7 @@ pub struct ProxyConfig {
     pub brain_url: String,
     pub redis_url: Option<String>,
     pub policy: RoutingPolicy,
+    pub allow_test_hooks: bool,
 }
 
 impl ProxyConfig {
@@ -195,6 +202,10 @@ impl ProxyConfig {
             .unwrap_or_else(|_| "configs/routing_policy.yaml".to_string());
         let upstream_url = std::env::var("LOOM_UPSTREAM_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
+        let allow_test_hooks = std::env::var("LOOM_ALLOW_TEST_HOOKS")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
 
         let policy = match RoutingPolicy::from_file(&policy_path) {
             Ok(p) => p,
@@ -209,6 +220,7 @@ impl ProxyConfig {
             brain_url,
             redis_url,
             policy,
+            allow_test_hooks,
         }
     }
 }
@@ -222,6 +234,16 @@ mod tests {
         let expanded =
             expand_env_vars("url: ${LOOM_NONEXISTENT_TEST_VAR:-http://127.0.0.1:8081}/v1");
         assert_eq!(expanded, "url: http://127.0.0.1:8081/v1");
+    }
+
+    #[test]
+    fn test_expand_env_vars_preserves_multibyte_utf8() {
+        let raw = "# 日本語コメント 🚀 café — ${LOOM_NONEXISTENT_UTF8:-こんにちは}/αβγ ${UNCLOSED";
+        let expanded = expand_env_vars(raw);
+        assert_eq!(
+            expanded,
+            "# 日本語コメント 🚀 café — こんにちは/αβγ ${UNCLOSED"
+        );
     }
 
     #[test]

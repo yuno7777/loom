@@ -40,7 +40,7 @@ class DecisionCascade:
         self.allow_test_hooks = (
             allow_test_hooks
             if allow_test_hooks is not None
-            else os.getenv("LOOM_ALLOW_TEST_HOOKS", "true").lower() in {"1", "true", "yes"}
+            else os.getenv("LOOM_ALLOW_TEST_HOOKS", "false").lower() in {"1", "true", "yes"}
         )
 
     async def decide(self, req: DecideRequest) -> DecideResponse:

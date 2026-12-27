@@ -28,6 +28,7 @@ pub struct ProxyState {
     pub cancel_registry: Arc<CancellationRegistry>,
     pub metrics: Arc<LoomMetrics>,
     pub http: reqwest::Client,
+    pub allow_test_hooks: bool,
 }
 
 impl ProxyState {
@@ -72,10 +73,20 @@ impl ProxyState {
             cancel_registry: Arc::new(CancellationRegistry::new()),
             metrics,
             http,
+            allow_test_hooks: cfg.allow_test_hooks,
         })
     }
 
     pub fn new_for_test(policy: RoutingPolicy, cache: PrefixCache, brain_url: &str) -> Arc<Self> {
+        Self::new_for_test_with_hooks(policy, cache, brain_url, false)
+    }
+
+    pub fn new_for_test_with_hooks(
+        policy: RoutingPolicy,
+        cache: PrefixCache,
+        brain_url: &str,
+        allow_test_hooks: bool,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
             .build()
@@ -104,6 +115,7 @@ impl ProxyState {
             cancel_registry: Arc::new(CancellationRegistry::new()),
             metrics,
             http,
+            allow_test_hooks,
         })
     }
 }
@@ -242,7 +254,8 @@ pub async fn chat_completions(
 
     let bypass_hdr_name = state.policy.cache.bypass_header.to_ascii_lowercase();
     let cache_bypass = is_truthy_header(&headers, &bypass_hdr_name);
-    let force_low_confidence = is_truthy_header(&headers, "x-loom-test-force-low-confidence");
+    let force_low_confidence =
+        state.allow_test_hooks && is_truthy_header(&headers, "x-loom-test-force-low-confidence");
     let cache_keys = state.cache.keys(&req.model, req.stream, &req.messages);
 
     // 1. Prefix-aware Redis cache lookup
@@ -380,14 +393,22 @@ pub async fn chat_completions(
     let mut last_failed: Option<(String, String)> = None;
     let mut upstream_total_ms = 0.0_f64;
 
-    let force_status_hdr = headers
-        .get("x-mock-force-status")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let force_tier_hdr = headers
-        .get("x-mock-force-tier")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let force_status_hdr = if state.allow_test_hooks {
+        headers
+            .get("x-mock-force-status")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+    let force_tier_hdr = if state.allow_test_hooks {
+        headers
+            .get("x-mock-force-tier")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
 
     for tier in candidates {
         let (allowed, cb_state) = state.circuit_breakers.allow_request(&tier);

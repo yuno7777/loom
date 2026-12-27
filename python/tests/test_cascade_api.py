@@ -118,3 +118,23 @@ def test_tier3_safe_default_when_all_tiers_fail() -> None:
     assert data["tier"] == "local_medium"
     assert data["decision_source"] == "safe_default"
     assert data["confidence"] == 0.0
+
+
+def test_test_hooks_disabled_by_default() -> None:
+    app = create_app(
+        laya_engine=_StubLaya(tier="local_small", conf=0.95),
+        gemini_engine=GeminiDecisionEngine(api_key=""),
+        preload_laya=False,
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/v1/decide",
+        json={
+            "messages": [{"role": "user", "content": "Capital of France?"}],
+            "force_low_confidence": True,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["decision_source"] == "laya_local"
+    assert data["escalated"] is False

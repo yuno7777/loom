@@ -458,3 +458,64 @@ async fn test_tier3_safe_default_when_brain_down_and_injection_block() {
     assert_eq!(resp_block.status(), StatusCode::BAD_REQUEST);
     assert_eq!(resp_block.headers().get("x-loom-tier").unwrap(), "blocked");
 }
+
+#[tokio::test]
+async fn test_test_hooks_ignored_when_disabled() {
+    let brain = MockServer::start().await;
+    let upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/decide"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "force_low_confidence": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tier": "local_small",
+            "decision_source": "laya_local",
+            "confidence": 0.94
+        })))
+        .mount(&brain)
+        .await;
+
+    // Upstream fails if x-mock-force-status is leaked!
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("x-mock-force-status", "429"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&upstream)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_json_body("loom-local-small-8b", "Clean")),
+        )
+        .mount(&upstream)
+        .await;
+
+    let policy = RoutingPolicy::fallback_default(&upstream.uri());
+    let state = ProxyState::new_for_test(policy, PrefixCache::disabled(), &brain.uri());
+    let app = build_router(state);
+
+    let body = json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-loom-test-force-low-confidence", "true")
+                .header("x-mock-force-status", "429")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-loom-tier").unwrap(), "local_small");
+}
