@@ -86,10 +86,13 @@ jobs:
         run: PYTHONPATH=python uv run --no-project --with pydantic --with numpy --with pyyaml --with tabulate python -m loom_eval.ci_gate
 
   supply-chain-security:
-    name: Supply-Chain Security & CycloneDX SBOM
+    name: Supply-Chain Security, cargo-deny & CycloneDX SBOM
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
       - name: Generate and validate CycloneDX 1.5 SBOM
         run: |
           python3 scripts/generate_sbom.py -o sbom.cdx.json
@@ -107,4 +110,37 @@ jobs:
         with:
           name: loom-cyclonedx-sbom
           path: sbom.cdx.json
+
+  helm-and-sdks:
+    name: Helm Chart Lint/Render & Python/TS SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint and template Helm chart (including NetworkPolicy & ServiceMonitor)
+        run: |
+          helm lint deploy/helm/loom
+          helm template loom deploy/helm/loom \
+            --set networkPolicy.enabled=true \
+            --set serviceMonitor.enabled=true > /tmp/loom-rendered.yaml
+          python3 -c 'import yaml; docs=[d for d in yaml.safe_load_all(open("/tmp/loom-rendered.yaml")) if d]; assert len(docs) >= 10, f"expected >=10 k8s manifests, got {len(docs)}"'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: sdk-ts/package-lock.json
+      - name: Build and test @loom-gateway/sdk (TypeScript)
+        working-directory: sdk-ts
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Verify standalone zero-ML Python loom-sdk sdist & wheel build
+        run: |
+          uv build --out-dir /tmp/loom-sdk-dist sdk/
+          ls -lh /tmp/loom-sdk-dist
+
 

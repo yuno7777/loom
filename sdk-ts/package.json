@@ -1,0 +1,39 @@
+{
+  "name": "@loom-gateway/sdk",
+  "version": "0.4.0",
+  "description": "Zero-dependency TypeScript/JavaScript SDK for the Loom LLM Inference Gateway (routing receipts, SSE streaming, Responses API, Guardrailed MCP, and Admin API).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  },
+  "keywords": [
+    "llm",
+    "ai-gateway",
+    "inference-routing",
+    "openai",
+    "anthropic",
+    "gemini",
+    "mcp",
+    "loom"
+  ]
+}

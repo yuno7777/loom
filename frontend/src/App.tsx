@@ -29,18 +29,22 @@ import {
 } from "@heroicons/react/24/outline";
 
 import {
+  fetchAdminKeys,
   fetchAdminPolicy,
   fetchAdminTraces,
   fetchBrainHealth,
+  fetchPolicyHistory,
   fetchPrometheusMetrics,
   fetchProvidersHealth,
   fetchProxyHealth,
   fetchResearchStats,
   fetchUpstreamHealth,
+  type AdminKeysSnapshot,
   type AdminPolicySnapshot,
   type BillingTraceEvent,
   type BrainHealth,
   type ParsedPrometheusMetrics,
+  type PolicyHistorySnapshot,
   type ProvidersHealthSnapshot,
   type ProxyHealth,
   type ResearchStatsSnapshot,
@@ -99,6 +103,8 @@ export default function App() {
   const [providersHealth, setProvidersHealth] = useState<ProvidersHealthSnapshot | null>(null);
   const [adminTraces, setAdminTraces] = useState<BillingTraceEvent[] | null>(null);
   const [researchStats, setResearchStats] = useState<ResearchStatsSnapshot | null>(null);
+  const [adminKeys, setAdminKeys] = useState<AdminKeysSnapshot | null>(null);
+  const [policyHistory, setPolicyHistory] = useState<PolicyHistorySnapshot | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const handleApiKeyChange = (val: string) => {
@@ -116,7 +122,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     setIsRefreshing(true);
-    const [p, b, u, m, pol, prov, tr, rs] = await Promise.all([
+    const [p, b, u, m, pol, prov, tr, rs, keys, hist] = await Promise.all([
       fetchProxyHealth(),
       fetchBrainHealth(),
       fetchUpstreamHealth(),
@@ -125,6 +131,8 @@ export default function App() {
       fetchProvidersHealth(apiKey),
       fetchAdminTraces(apiKey),
       fetchResearchStats(apiKey),
+      fetchAdminKeys(apiKey),
+      fetchPolicyHistory(apiKey),
     ]);
     setProxyHealth(p);
     setBrainHealth(b);
@@ -134,6 +142,8 @@ export default function App() {
     setProvidersHealth(prov);
     setAdminTraces(tr);
     setResearchStats(rs);
+    setAdminKeys(keys);
+    setPolicyHistory(hist);
     setIsRefreshing(false);
   }, [apiKey]);
 
@@ -216,7 +226,7 @@ export default function App() {
           header={
             <SideNavHeading
               heading="Loom"
-              subheading="Inference Gateway v0.3"
+              subheading="Inference Gateway v0.4"
               icon={<NavIcon icon={<Icon icon={ServerStackIcon} size="sm" />} />}
               headingHref="?tab=overview"
             />
@@ -349,6 +359,8 @@ export default function App() {
                   metrics={metrics}
                   providersHealth={providersHealth}
                   researchStats={researchStats}
+                  adminKeys={adminKeys}
+                  policyHistory={policyHistory}
                   isRefreshing={isRefreshing}
                   onRefresh={() => void refreshAll()}
                 />
