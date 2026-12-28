@@ -14,6 +14,7 @@ DecisionSource = Literal[
     "routing_cache",
     "semantic_cache",
     "linucb_bandit",
+    "lagrangian_dual",
     "laya_local",
     "gemini_decision_1",
     "heuristic_fallback",
@@ -77,3 +78,6 @@ class FeedbackResponse(BaseModel):
     aci_alpha_t: float | None = None
     bandit_updated: bool = False
     bandit_reward: float | None = None
+    lagrangian_updated: bool = False
+    lagrangian_lambda_cost: float | None = None
+    lagrangian_lambda_latency: float | None = None

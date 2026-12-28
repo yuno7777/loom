@@ -576,6 +576,7 @@ pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::HeaderName::from_static("x-loom-cache-stochastic"),
             header::HeaderName::from_static("x-loom-min-tier"),
             header::HeaderName::from_static("x-loom-region"),
+            header::HeaderName::from_static("x-loom-speculative"),
             header::HeaderName::from_static("x-loom-test-force-low-confidence"),
             header::HeaderName::from_static("x-mock-force-status"),
             header::HeaderName::from_static("x-mock-force-tier"),
@@ -592,6 +593,7 @@ pub fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::HeaderName::from_static("x-loom-net-saved-usd"),
             header::HeaderName::from_static("x-loom-cost-status"),
             header::HeaderName::from_static("x-loom-budget-action"),
+            header::HeaderName::from_static("x-loom-speculative"),
         ]);
 
     if parsed.is_empty() {

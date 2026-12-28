@@ -546,3 +546,67 @@ pub async fn admin_research_stats(
             .into_response(),
     }
 }
+
+#[derive(Deserialize)]
+pub struct UpdateRouterWeightsRequest {
+    pub tenant_id: Option<String>,
+    pub weights: Value,
+}
+
+/// `GET /admin/router/weights` returns active global & per-tenant INT8 student metadata (`LOOM-V4-012`).
+pub async fn admin_get_router_weights(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Metrics) {
+        return *resp;
+    }
+    let students = crate::fast_router::list_student_metadata();
+    (StatusCode::OK, Json(json!({ "students": students }))).into_response()
+}
+
+/// `POST /admin/router/weights` validates and atomically hot-swaps embedded INT8 routing student weights
+/// globally or for a specific tenant via lock-free `ArcSwap` / `DashMap` (`LOOM-V4-012`).
+pub async fn admin_update_router_weights(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateRouterWeightsRequest>,
+) -> Response {
+    let admin = match state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
+    match crate::fast_router::hot_swap_student_weights(req.tenant_id.as_deref(), &req.weights) {
+        Ok(meta) => {
+            state.auth.record_audit(
+                "router_weights_swap",
+                &admin.key_id,
+                &admin.tenant_id,
+                &meta.scope,
+                "active",
+            );
+            state.store.record_audit_event(
+                &admin.key_id,
+                "router_weights_swap",
+                &meta.scope,
+                "active",
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "swapped",
+                    "student": meta,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "status": "rejected",
+                "error": err,
+            })),
+        )
+            .into_response(),
+    }
+}

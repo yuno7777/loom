@@ -161,3 +161,137 @@ def extract_bandit_context(prompt: str, twin_states: dict[str, DigitalTwinArmSta
         ],
         dtype=np.float64,
     )
+
+
+_BASE_TIER_LATENCY_MS: dict[str, float] = {
+    "local_small": 70.0,
+    "local_medium": 180.0,
+    "frontier_reasoning": 540.0,
+}
+
+_TIER_INPUT_RATE_PER_1M: dict[str, float] = {
+    "local_small": 0.05,
+    "local_medium": 0.25,
+    "frontier_reasoning": 5.00,
+}
+
+_TIER_OUTPUT_RATE_PER_1M: dict[str, float] = {
+    "local_small": 0.10,
+    "local_medium": 0.60,
+    "frontier_reasoning": 15.00,
+}
+
+
+@dataclass
+class LagrangianDualRouter:
+    """Production Joint Multi-Objective Primal-Dual Lagrangian Router (`LOOM-V4-013`).
+
+    Selects the inference tier maximizing:
+        Q_hat(x, k) - lambda_cost * C_eff(x, k) - lambda_latency * max(0, L_eff(x, k) - target_ttft_ms)
+
+    where `Q_hat(x, k) = sum_{d <= k} P(d | x)` is the cumulative capability sufficiency
+    probability from calibrated Stage-1 routing probabilities, and dual multipliers
+    (`lambda_cost`, `lambda_latency`) adapt online via projected subgradient ascent on
+    live observed cost and TTFT telemetry from `loom-proxy`.
+    """
+
+    target_cost_usd: float = 0.0022
+    target_ttft_ms: float = 300.0
+    lr_cost: float = 60.0
+    lr_latency: float = 0.0004
+    lambda_cost: float = 80.0
+    lambda_latency: float = 0.0003
+    kv_prefill_speedup: float = 0.45
+    kv_cost_discount: float = 0.35
+    decisions_total: int = 0
+    updates_total: int = 0
+    tier_selections: dict[str, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.tier_selections is None:
+            self.tier_selections = {t: 0 for t in TIERS}
+
+    @staticmethod
+    def _estimate_cost_usd(tier: str, prompt_tokens: int, output_tokens: int = 160) -> float:
+        in_rate = _TIER_INPUT_RATE_PER_1M.get(tier, 0.25)
+        out_rate = _TIER_OUTPUT_RATE_PER_1M.get(tier, 0.60)
+        return (prompt_tokens / 1_000_000.0) * in_rate + (output_tokens / 1_000_000.0) * out_rate
+
+    def select_tier(
+        self,
+        probs: dict[str, float],
+        est_prompt_tokens: int = 256,
+        kv_affinity_tier: str | None = None,
+    ) -> tuple[str, dict[str, float]]:
+        self.decisions_total += 1
+        p_small = float(probs.get("local_small", 0.0))
+        p_med = float(probs.get("local_medium", 0.0))
+        p_front = float(probs.get("frontier_reasoning", 0.0))
+        total_p = p_small + p_med + p_front
+        if total_p <= 1e-8:
+            p_small, p_med, p_front = 0.2, 0.6, 0.2
+        else:
+            p_small, p_med, p_front = p_small / total_p, p_med / total_p, p_front / total_p
+
+        # Cumulative sufficiency probability: higher tiers satisfy easier prompts
+        q_hat = {
+            "local_small": p_small,
+            "local_medium": min(1.0, p_small + p_med),
+            "frontier_reasoning": 1.0,
+        }
+        prompt_toks = max(32, int(est_prompt_tokens))
+        scores: dict[str, float] = {}
+        for tier in TIERS:
+            raw_c = self._estimate_cost_usd(tier, prompt_toks)
+            raw_l = _BASE_TIER_LATENCY_MS[tier]
+            if kv_affinity_tier == tier:
+                eff_c = raw_c * (1.0 - self.kv_cost_discount)
+                eff_l = raw_l * (1.0 - self.kv_prefill_speedup)
+            else:
+                eff_c = raw_c
+                eff_l = raw_l
+            slo_excess = max(0.0, eff_l - self.target_ttft_ms)
+            scores[tier] = q_hat[tier] - self.lambda_cost * eff_c - self.lambda_latency * slo_excess
+
+        chosen = max(scores.items(), key=lambda kv: kv[1])[0]
+        assert self.tier_selections is not None
+        self.tier_selections[chosen] = self.tier_selections.get(chosen, 0) + 1
+        return chosen, scores
+
+    def update(
+        self,
+        observed_cost_usd: float | None = None,
+        observed_ttft_ms: float | None = None,
+    ) -> tuple[float, float]:
+        if observed_cost_usd is not None:
+            self.lambda_cost = float(
+                np.clip(
+                    self.lambda_cost + self.lr_cost * (float(observed_cost_usd) - self.target_cost_usd),
+                    0.0,
+                    2500.0,
+                )
+            )
+        if observed_ttft_ms is not None:
+            self.lambda_latency = float(
+                np.clip(
+                    self.lambda_latency
+                    + self.lr_latency * (float(observed_ttft_ms) - self.target_ttft_ms) / 100.0,
+                    0.0,
+                    0.08,
+                )
+            )
+        if observed_cost_usd is not None or observed_ttft_ms is not None:
+            self.updates_total += 1
+        return self.lambda_cost, self.lambda_latency
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "target_cost_usd": self.target_cost_usd,
+            "target_ttft_ms": self.target_ttft_ms,
+            "lambda_cost": round(self.lambda_cost, 4),
+            "lambda_latency": round(self.lambda_latency, 6),
+            "decisions_total": self.decisions_total,
+            "updates_total": self.updates_total,
+            "tier_selections": dict(self.tier_selections or {}),
+        }
+

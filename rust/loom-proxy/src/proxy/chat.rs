@@ -660,7 +660,11 @@ async fn chat_completions_inner(
             },
         }
     } else if state.embedded_router {
-        crate::fast_router::decide_embedded(&req, policy.cascade.injection_probability_threshold)
+        crate::fast_router::decide_embedded_for_tenant(
+            &req,
+            policy.cascade.injection_probability_threshold,
+            Some(&tenant.tenant_id),
+        )
     } else {
         match state
             .router_client
@@ -848,7 +852,7 @@ async fn chat_completions_inner(
     let region_hdr = headers.get("x-loom-region").and_then(|v| v.to_str().ok());
     let req_caps = RequiredCapabilities::from_request(&req, min_tier_hdr, region_hdr);
 
-    let candidates: Vec<String> = build_candidate_chain(&policy, &decision.tier)
+    let mut candidates: Vec<String> = build_candidate_chain(&policy, &decision.tier)
         .into_iter()
         .filter(|t| {
             tenant.allows_tier(t)
@@ -868,6 +872,34 @@ async fn chat_completions_inner(
             "capability_mismatch",
             &request_id,
         );
+    }
+
+    // Opt-in Production Speculative Small-Model Cascade (LOOM-V4-014):
+    // When enabled via policy or `X-Loom-Speculative: true` on non-streaming requests routed to
+    // a higher-cost tier, try `draft_tier` first and deterministically verify quality before returning.
+    let speculative_requested = !req.stream
+        && (policy.speculative_cascade.enabled || is_truthy_header(&headers, "x-loom-speculative"));
+    let mut speculative_draft_active = false;
+    let mut speculative_status_hdr: Option<&'static str> = None;
+    let mut speculative_escalation_hop = false;
+    if speculative_requested {
+        let draft_tier = &policy.speculative_cascade.draft_tier;
+        let escalate_tier = &policy.speculative_cascade.escalate_tier;
+        let draft_eligible = candidates.first().map(|t| t.as_str()) != Some(draft_tier.as_str())
+            && tenant.allows_tier(draft_tier)
+            && policy
+                .tiers
+                .get(draft_tier)
+                .is_some_and(|cfg| req_caps.tier_satisfies(draft_tier, cfg));
+        if draft_eligible {
+            candidates.retain(|t| t != draft_tier);
+            if let Some(pos) = candidates.iter().position(|t| t == escalate_tier) {
+                let esc = candidates.remove(pos);
+                candidates.insert(0, esc);
+            }
+            candidates.insert(0, draft_tier.clone());
+            speculative_draft_active = true;
+        }
     }
 
     let should_write_cache = !cache_write_bypass && !is_safe_default && policy.cache.enabled;
@@ -912,10 +944,12 @@ async fn chat_completions_inner(
         }
         let remaining_budget = total_deadline.saturating_duration_since(now);
 
-        if attempt_idx > 0 && !state.retry_budget.try_consume_retry() {
+        if attempt_idx > 0 && !speculative_escalation_hop && !state.retry_budget.try_consume_retry()
+        {
             state.metrics.retry_budget_exhausted_total.inc();
             break;
         }
+        speculative_escalation_hop = false;
 
         let (maybe_permit, cb_state) = state.circuit_breakers.try_acquire(&tier);
         state
@@ -2147,6 +2181,31 @@ async fn chat_completions_inner(
                 .with_label_values(&[&tier])
                 .set(st.as_metric_value());
 
+            // Production Speculative Small-Model Cascade Verifier (LOOM-V4-014):
+            // Accept verified cheap drafts immediately; otherwise record exact draft spend in
+            // `retry_wasted_usd` and transparently escalate to the next candidate tier.
+            if speculative_draft_active && tier == policy.speculative_cascade.draft_tier {
+                let parsed_draft =
+                    serde_json::from_slice::<Value>(&body_bytes).unwrap_or(Value::Null);
+                let (verified, _reason) = crate::fast_router::verify_speculative_draft(
+                    &req,
+                    &parsed_draft,
+                    policy.speculative_cascade.min_draft_chars,
+                );
+                speculative_draft_active = false;
+                if verified {
+                    state.metrics.speculative_draft_accepted_total.inc();
+                    speculative_status_hdr = Some("DRAFT_ACCEPTED");
+                } else {
+                    let draft_usage = UsageBreakdown::from_openai_json(&body_bytes, prompt_est);
+                    retry_wasted_usd += tier_cfg.compute_detailed_cost_usd(&draft_usage);
+                    state.metrics.speculative_escalated_total.inc();
+                    speculative_status_hdr = Some("ESCALATED");
+                    speculative_escalation_hop = true;
+                    continue;
+                }
+            }
+
             let failover_hops_count = failed_hops.len();
             flush_failover_hops(&state.metrics, &mut failed_hops, &tier);
 
@@ -2330,6 +2389,18 @@ async fn chat_completions_inner(
                 Some(decision.confidence),
                 decision.escalation_reason.as_deref(),
             );
+            if let Some(spec_val) = speculative_status_hdr {
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-loom-speculative"),
+                    HeaderValue::from_static(spec_val),
+                );
+            }
+            if ledger.retry_wasted_usd > 0.0 {
+                if let Ok(v) = HeaderValue::from_str(&format!("{:.6}", ledger.retry_wasted_usd)) {
+                    resp.headers_mut()
+                        .insert(HeaderName::from_static("x-loom-retry-wasted-usd"), v);
+                }
+            }
             if tool_injection_flagged {
                 resp.headers_mut().insert(
                     HeaderName::from_static("x-loom-tool-quarantine"),
