@@ -1,7 +1,9 @@
-use serde::Deserialize;
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::edge_guard::screen_messages;
 use crate::types::{BrainDecideResponse, ChatCompletionRequest};
@@ -21,10 +23,29 @@ struct StudentWeightsPayload {
     b2: Vec<f32>,
 }
 
-/// Zero-dependency embedded INT8 quantized distilled 2-layer MLP routing student (`LOOM-RES-005`).
+/// Redacted runtime metadata for an active embedded INT8 distilled routing student (`LOOM-V4-012`).
+#[derive(Debug, Clone, Serialize)]
+pub struct StudentMetadata {
+    pub scope: String,
+    pub dim: usize,
+    pub hidden: usize,
+    pub param_count: usize,
+    pub weights_bytes: usize,
+    pub loaded_at_unix: u64,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Zero-dependency embedded INT8 quantized distilled 2-layer MLP routing student (`LOOM-RES-005`, `LOOM-V4-012`).
 ///
 /// Shares bit-identical FNV-1a 32-bit multilingual word + char 3-gram + structural featurization
-/// with `python/loom_eval/research/distill_student.py` (`96.67%` OOD accuracy, 12.6 KB weights).
+/// with `python/loom_eval/research/distill_student.py` (`96.67%` OOD accuracy, 12.6 KB weights),
+/// and supports zero-downtime `ArcSwap` global & per-tenant hot-swapping via `POST /admin/router/weights`.
 pub struct EmbeddedInt8Student {
     dim: usize,
     hidden: usize,
@@ -34,30 +55,141 @@ pub struct EmbeddedInt8Student {
     b1: Vec<f32>,
     w2_q: Vec<i8>,
     b2: Vec<f32>,
+    loaded_at_unix: u64,
 }
 
-static STUDENT: OnceLock<EmbeddedInt8Student> = OnceLock::new();
+static GLOBAL_STUDENT: OnceLock<ArcSwap<EmbeddedInt8Student>> = OnceLock::new();
+static TENANT_STUDENTS: OnceLock<DashMap<String, Arc<EmbeddedInt8Student>>> = OnceLock::new();
+
+fn global_slot() -> &'static ArcSwap<EmbeddedInt8Student> {
+    GLOBAL_STUDENT.get_or_init(|| {
+        let student = EmbeddedInt8Student::from_json_str(STUDENT_WEIGHTS_JSON)
+            .expect("embedded student_weights.json must be valid");
+        ArcSwap::from_pointee(student)
+    })
+}
+
+fn tenant_slots() -> &'static DashMap<String, Arc<EmbeddedInt8Student>> {
+    TENANT_STUDENTS.get_or_init(DashMap::new)
+}
+
+/// Validates and atomically swaps INT8 student weights for either the global default or a specific tenant (`LOOM-V4-012`).
+pub fn hot_swap_student_weights(
+    tenant_id: Option<&str>,
+    weights_json: &Value,
+) -> Result<StudentMetadata, String> {
+    let student = Arc::new(EmbeddedInt8Student::from_json_value(weights_json)?);
+    let scope = match tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => {
+            tenant_slots().insert(tid.to_string(), Arc::clone(&student));
+            format!("tenant:{tid}")
+        }
+        None => {
+            global_slot().store(Arc::clone(&student));
+            "global".to_string()
+        }
+    };
+    Ok(student.metadata(&scope))
+}
+
+/// Lists active global and per-tenant INT8 distilled routing students.
+pub fn list_student_metadata() -> Vec<StudentMetadata> {
+    let mut out = vec![global_slot().load().metadata("global")];
+    for entry in tenant_slots().iter() {
+        out.push(entry.value().metadata(&format!("tenant:{}", entry.key())));
+    }
+    out
+}
 
 impl EmbeddedInt8Student {
-    pub fn global() -> &'static Self {
-        STUDENT.get_or_init(|| {
-            let payload: StudentWeightsPayload = serde_json::from_str(STUDENT_WEIGHTS_JSON)
-                .expect("embedded student_weights.json must be valid");
-            assert_eq!(payload.w1_q.len(), payload.dim * payload.hidden);
-            assert_eq!(payload.b1.len(), payload.hidden);
-            assert_eq!(payload.w2_q.len(), payload.hidden * 3);
-            assert_eq!(payload.b2.len(), 3);
-            Self {
-                dim: payload.dim,
-                hidden: payload.hidden,
-                w1_scale: payload.w1_scale,
-                w2_scale: payload.w2_scale,
-                w1_q: payload.w1_q,
-                b1: payload.b1,
-                w2_q: payload.w2_q,
-                b2: payload.b2,
-            }
+    pub fn global() -> Arc<Self> {
+        global_slot().load_full()
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let val: Value =
+            serde_json::from_str(raw).map_err(|e| format!("invalid student JSON: {e}"))?;
+        Self::from_json_value(&val)
+    }
+
+    pub fn from_json_value(val: &Value) -> Result<Self, String> {
+        let payload: StudentWeightsPayload = serde_json::from_value(val.clone())
+            .map_err(|e| format!("invalid weights schema: {e}"))?;
+        if payload.dim < 16 || payload.dim > 4096 {
+            return Err(format!("dim must be in [16, 4096], got {}", payload.dim));
+        }
+        if payload.hidden < 4 || payload.hidden > 512 {
+            return Err(format!(
+                "hidden must be in [4, 512], got {}",
+                payload.hidden
+            ));
+        }
+        if !payload.w1_scale.is_finite() || payload.w1_scale <= 0.0 {
+            return Err("w1_scale must be finite and > 0".to_string());
+        }
+        if !payload.w2_scale.is_finite() || payload.w2_scale <= 0.0 {
+            return Err("w2_scale must be finite and > 0".to_string());
+        }
+        let expected_w1 = payload
+            .dim
+            .checked_mul(payload.hidden)
+            .ok_or_else(|| "dim * hidden overflow".to_string())?;
+        let expected_w2 = payload
+            .hidden
+            .checked_mul(3)
+            .ok_or_else(|| "hidden * 3 overflow".to_string())?;
+        if payload.w1_q.len() != expected_w1 {
+            return Err(format!(
+                "w1_q length mismatch: expected {expected_w1}, got {}",
+                payload.w1_q.len()
+            ));
+        }
+        if payload.b1.len() != payload.hidden {
+            return Err(format!(
+                "b1 length mismatch: expected {}, got {}",
+                payload.hidden,
+                payload.b1.len()
+            ));
+        }
+        if payload.w2_q.len() != expected_w2 {
+            return Err(format!(
+                "w2_q length mismatch: expected {expected_w2}, got {}",
+                payload.w2_q.len()
+            ));
+        }
+        if payload.b2.len() != 3 {
+            return Err(format!(
+                "b2 length mismatch: expected 3, got {}",
+                payload.b2.len()
+            ));
+        }
+        if !payload.b1.iter().all(|v| v.is_finite()) || !payload.b2.iter().all(|v| v.is_finite()) {
+            return Err("biases b1/b2 must contain only finite floats".to_string());
+        }
+        Ok(Self {
+            dim: payload.dim,
+            hidden: payload.hidden,
+            w1_scale: payload.w1_scale,
+            w2_scale: payload.w2_scale,
+            w1_q: payload.w1_q,
+            b1: payload.b1,
+            w2_q: payload.w2_q,
+            b2: payload.b2,
+            loaded_at_unix: now_unix_secs(),
         })
+    }
+
+    pub fn metadata(&self, scope: &str) -> StudentMetadata {
+        let param_count = self.w1_q.len() + self.b1.len() + self.w2_q.len() + self.b2.len();
+        let weights_bytes = self.w1_q.len() + self.w2_q.len() + (self.b1.len() + self.b2.len()) * 4;
+        StudentMetadata {
+            scope: scope.to_string(),
+            dim: self.dim,
+            hidden: self.hidden,
+            param_count,
+            weights_bytes,
+            loaded_at_unix: self.loaded_at_unix,
+        }
     }
 
     #[inline]
@@ -230,6 +362,15 @@ pub fn decide_embedded(
     req: &ChatCompletionRequest,
     injection_threshold: f64,
 ) -> BrainDecideResponse {
+    decide_embedded_for_tenant(req, injection_threshold, None)
+}
+
+/// Tenant-aware embedded Stage 0 + INT8 student router checking per-tenant distilled weights first (`LOOM-V4-012`).
+pub fn decide_embedded_for_tenant(
+    req: &ChatCompletionRequest,
+    injection_threshold: f64,
+    tenant_id: Option<&str>,
+) -> BrainDecideResponse {
     let t0 = Instant::now();
     let guard = screen_messages(&req.messages, injection_threshold);
     if guard.suspicious {
@@ -302,7 +443,16 @@ pub fn decide_embedded(
         }
     }
 
-    let probs = EmbeddedInt8Student::global().predict_probs(&combined);
+    let (student, source_name) = match tenant_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tid| tenant_slots().get(tid).map(|r| Arc::clone(r.value())))
+    {
+        Some(custom) => (custom, "embedded_rust_tenant_student"),
+        None => (EmbeddedInt8Student::global(), "embedded_rust_int8_student"),
+    };
+
+    let probs = student.predict_probs(&combined);
     let mut best_idx = 0usize;
     if probs[1] > probs[best_idx] {
         best_idx = 1;
@@ -334,7 +484,7 @@ pub fn decide_embedded(
 
     BrainDecideResponse {
         tier: TIER_NAMES[best_idx].to_string(),
-        decision_source: "embedded_rust_int8_student".to_string(),
+        decision_source: source_name.to_string(),
         confidence: conf,
         blocked: false,
         injection_probability: guard.probability,
@@ -342,6 +492,82 @@ pub fn decide_embedded(
         escalated,
         escalation_reason,
     }
+}
+
+/// Deterministic zero-LLM-overhead verifier for Production Speculative Small-Model Cascade (`LOOM-V4-014`).
+///
+/// Inspects a small-model draft response for substantive content, refusal/uncertainty markers,
+/// requested JSON schema validity, and balanced code blocks before deciding whether to accept the
+/// draft or transparently escalate to the frontier tier.
+pub fn verify_speculative_draft(
+    req: &ChatCompletionRequest,
+    draft_json: &Value,
+    min_chars: usize,
+) -> (bool, &'static str) {
+    let Some(msg) = draft_json
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+    else {
+        return (false, "missing_choice_message");
+    };
+
+    // Valid non-empty tool_calls when tools were provided is an accepted draft
+    if req.extra.contains_key("tools") {
+        if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+            if !calls.is_empty() {
+                return (true, "verified_tool_call");
+            }
+        }
+    }
+
+    let content = msg
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if content.len() < min_chars.max(1) {
+        return (false, "draft_too_short");
+    }
+
+    let lower = content.to_ascii_lowercase();
+    const UNCERTAINTY_MARKERS: [&str; 10] = [
+        "i'm not sure",
+        "i am not sure",
+        "i cannot answer",
+        "i can't answer",
+        "i don't know",
+        "i do not know",
+        "as an ai language model",
+        "unable to verify",
+        "insufficient information",
+        "cannot provide a definitive",
+    ];
+    if UNCERTAINTY_MARKERS.iter().any(|m| lower.contains(m)) {
+        return (false, "low_confidence_or_refusal");
+    }
+
+    // If caller requested structured JSON output, verify strict JSON parseability
+    if let Some(rf) = req.extra.get("response_format") {
+        let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(rf_type, "json_object" | "json_schema") {
+            let trimmed_json = content
+                .strip_prefix("```json")
+                .or_else(|| content.strip_prefix("```"))
+                .map(|s| s.trim().trim_end_matches("```").trim())
+                .unwrap_or(content);
+            if serde_json::from_str::<Value>(trimmed_json).is_err() {
+                return (false, "invalid_json_schema");
+            }
+        }
+    }
+
+    // Verify balanced code fences when draft includes fenced code
+    if content.matches("```").count() % 2 != 0 {
+        return (false, "unbalanced_code_fence");
+    }
+
+    (true, "verified_draft")
 }
 
 #[cfg(test)]

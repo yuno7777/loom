@@ -13,25 +13,30 @@ Loom sits in front of cloud and self-hosted LLM endpoints as a drop-in OpenAI-co
 
 ---
 
-## Key Capabilities (v0.3.0)
+## Key Capabilities (v0.4.0 / v0.5.0)
 
-- **Hardened Rust Data Plane (`rust/loom-proxy`, 9.1 MB stripped LTO binary, ~19 MB RSS, 148 MB container):**
+- **Hardened Modular Rust Data Plane (`rust/loom-proxy`, ~19 MB RSS, modular `proxy/{mod,state,admin,openai_compat,chat}.rs`):**
   - Lock-free `AtomicU64` sliding-window circuit breakers with drop-safe half-open probe guards, token-bucket `RetryBudget` anti-retry-storm protection, opt-in budget-bounded hedged requests (`hedge_after_ms`), graceful `SIGTERM` draining (`/readyz`), body-size (413) & concurrency (503) admission control, and zero-downtime `ArcSwap` YAML hot reload (`POST /admin/reload`, `SIGHUP`).
-  - Streaming-safe SSE pass-through preserving multi-byte UTF-8, `tool_calls`, mid-stream error detection, slow-consumer timeouts, and tenant-scoped `X-Loom-Session-Id` cancellation (`499`).
-  - **Embedded 12.6 KB Distilled INT8 Neural Student (`LOOM_EMBEDDED_ROUTER=true`):** Zero-Python-hop multilingual 2-layer INT8 MLP (`student_weights.json`, 96.67% OOD accuracy, bit-exact FNV-1a Python↔Rust parity) compiled directly into `loom-proxy`.
-- **Multi-Provider & Enterprise Cloud Adapters:**
-  - Native adapters for OpenAI-compatible APIs (OpenAI, Groq, vLLM, SGLang, Ollama, llama.cpp), Anthropic `/v1/messages`, Google Gemini, **Azure OpenAI** (`api-key`), **AWS Bedrock Converse API** (pure-Rust SigV4 signer), and **Google Vertex AI** (OAuth Bearer).
-  - Power-of-Two-Choices (P2C) + EWMA TTFT load balancing, capability & context-window enforcement, active vLLM/SGLang/Ollama GPU saturation probing, and isolated per-provider HTTP/2 pools.
-- **Two-Tier L1/L2 Caching & KV-Cache Efficiency:**
-  - In-process L1 TinyLFU (`moka`) + 1-RTT pipelined LZ4-compressed Redis L2 with full parameter/tenant/epoch cache-key isolation, 64-way `SingleFlightGroup` coalescing (`COALESCED`), hierarchical multi-turn prefix caching, provider-native prompt caching (`cache_control: ephemeral` / `prompt_cache_key` / `cachedContent`), bounded-load HRW consistent-hash KV affinity, and instant O(1) per-tenant cache purge (`POST /admin/cache/purge`).
-- **Fast-First Calibrated Routing, Online Controllers & Edge Safety (`python/loom_brain`, 389 MB lean CPU container):**
+  - **Multi-Cloud Native Streaming Translation (`sse.rs`):** Full incremental SSE translation for Anthropic `/v1/messages`, Google Gemini / Vertex AI (`:streamGenerateContent?alt=sse`), and pure-Rust **AWS Bedrock ConverseStream** binary EventStream (`application/vnd.amazon.eventstream` + SigV4) → canonical OpenAI SSE + `data: [DONE]`, plus incremental `POST /v1/responses` SSE streaming.
+  - **Production Speculative Small-Model Cascade (`LOOM-V4-014`):** Opt-in `speculative_cascade` policy or `X-Loom-Speculative: true` tries cheap `local_small` drafts first, deterministically verifies length/confidence/JSON/code-fence integrity (`X-Loom-Speculative: DRAFT_ACCEPTED`), or transparently escalates (`ESCALATED`) while honestly recording draft spend in `X-Loom-Retry-Wasted-Usd` & `loom_retry_wasted_usd_total`.
+  - **Per-Tenant Live INT8 Student Hot-Swapping (`LOOM-V4-012`):** Zero-Python-hop embedded 12.6 KB multilingual INT8 MLP (`student_weights.json`, 96.67% OOD accuracy, bit-exact FNV-1a Python↔Rust parity) upgraded with `ArcSwap` global + `DashMap` per-tenant live weight swapping (`POST/GET /admin/router/weights`) and the `python -m loom_eval.distill_cli` self-distillation pipeline.
+- **Multi-Provider, Guardrailed MCP Gateway & Enterprise Cloud:**
+  - Native adapters for OpenAI-compatible APIs (OpenAI, Groq, vLLM, SGLang, Ollama, llama.cpp), Anthropic, Google Gemini, Azure OpenAI, AWS Bedrock Converse (SigV4), and Google Vertex AI, backed by offline wire-contract verification (`python -m loom_eval.provider_contracts`).
+  - **Guardrailed MCP Tool Gateway (`POST /v1/mcp/tools/list`, `POST /v1/mcp/tools/call`):** Enforces SSRF validation, per-tenant/tool allowlists, mandatory indirect prompt-injection screening, and egress secret redaction on external MCP tool outputs.
+  - Power-of-Two-Choices (P2C) + EWMA TTFT load balancing, capability & context-window enforcement, explicit model/tier pinning with edge safety, active vLLM/SGLang/Ollama GPU saturation probing, and isolated per-provider HTTP/2 pools.
+- **Two-Tier Caching, Redis TLS/HA & Distributed Lua Rate Limiting:**
+  - In-process L1 TinyLFU (`moka`) + 1-RTT pipelined LZ4-compressed Redis L2 (`redis://` & `rediss://` TLS, Sentinel/Cluster topology config) with single-RTT atomic Lua sliding-window distributed RPM/TPM rate limiting (`check_distributed_rate_limit`), 64-way `SingleFlightGroup` coalescing (`COALESCED`), hierarchical multi-turn prefix caching, provider-native prompt caching, bounded-load HRW consistent-hash KV affinity, and instant O(1) per-tenant cache purge.
+- **Closed-Loop Online Research Control Plane (`python/loom_brain`):**
   - Sub-millisecond INT8 quantized Stage-1 router (**95.33% OOD accuracy**, **0.0% severe under-routing**, **0.89–1.73 ms CPU p95**) with temperature-scaled conformal escalation, optional Laya 421M / `gemini-decision-1` escalation, shadow evaluation, and multi-turn trajectory hysteresis.
-  - **Opt-In Online Research Controllers:** Adaptive Conformal Inference (`LOOM_ENABLE_ACI=true`), Online LinUCB Contextual Bandit (`LOOM_ENABLE_BANDIT=true`), and `GuardrailedSemanticCache` (`LOOM_ENABLE_SEMANTIC_CACHE=true`), updated live via `POST /v1/feedback` and inspected via `GET /v1/research/stats`.
+  - **Closed-Loop Proxy→Brain Feedback & Live Controllers:** Bounded non-blocking feedback emission (`POST /v1/feedback`, 0 ms hot-path latency) continuously updates Adaptive Conformal Inference (`LOOM_ENABLE_ACI=true`), LinUCB Contextual Bandit (`LOOM_ENABLE_BANDIT=true`), **Live Joint Primal-Dual Lagrangian SLA Router** (`LOOM_ENABLE_LAGRANGIAN=true`, `LOOM_TARGET_COST_USD`, `LOOM_TARGET_TTFT_MS`), and `GuardrailedSemanticCache`, observable via `GET /admin/research/stats` and the Astryx Console.
   - Multilingual/obfuscated prompt-injection defense (**100.0% recall**, **0.0% benign FPR**), degraded-mode `balanced_prod` Rust edge guard, optional egress PII/secret redaction, and indirect `role="tool"` injection quarantine.
-- **Security, FinOps & Governance:**
-  - Constant-time API key auth (`LOOM_AUTH_MODE=required`) with rotation/revocation/audit log, strict SSRF protection, optional cache-header privacy mode, custom CA/mTLS, internal `X-Loom-Internal-Token` proxy↔brain auth, optional Redis cross-replica sync (`LOOM_DISTRIBUTED_SYNC=true`), 5-component Cost Ledger, per-tenant budgets & RPM/TPM rate limits, immutable JSONL billing sink, and Unit-Economics Break-Even Analyzer (`python -m loom_eval.economics`).
-- **Lightweight SDK, Live Astryx Console (76.6 MB container) & Cloud-Native Ops:**
-  - Standalone zero-ML `loom-sdk` (`sdk/pyproject.toml`, only `httpx` + `pydantic`), zero-dependency JS/TS OpenAI SDK guide ([docs/JS_TS_INTEGRATION.md](docs/JS_TS_INTEGRATION.md)), live React 19 + Astryx Operations Console with Dry-Run routing cost explainability & YAML policy validator, Kubernetes Helm chart ([deploy/helm/loom/](deploy/helm/loom/)), Prometheus SLO alerts, CycloneDX 1.5 SBOM generator, SRE Runbooks ([docs/RUNBOOKS.md](docs/RUNBOOKS.md)), and automated DR failover drill ([scripts/dr_drill.py](scripts/dr_drill.py)).
+- **Enterprise Persistence, Native OTLP Tracing, Security & FinOps:**
+  - Optional zero-dependency **SQLite WAL control-plane persistence** (`LOOM_STATE_DB_PATH`) durably storing SHA-256 virtual API keys, revocations, YAML policy revision history (`GET /admin/policy/history`), and audit events across restarts (`GET /admin/keys`), alongside constant-time auth, strict SSRF protection, custom CA/mTLS, and internal `X-Loom-Internal-Token` proxy↔brain auth.
+  - **Native Async-Batched OTLP/HTTP Tracing (`LOOM_OTLP_ENDPOINT`)** exporting OpenTelemetry GenAI semantic-convention spans (`gen_ai.*`, `loom.*`) from both `loom-proxy` and `loom_brain`, plus Prometheus `CardinalityGuard` (`__overflow__` cap) protecting TSDB memory under unbounded tenants.
+- **Python & TypeScript SDKs, Live Astryx Console & Cloud-Native Ops:**
+  - Standalone zero-ML Python `loom-sdk` (`sdk/pyproject.toml`, 6.7 KB wheel) **and** zero-dependency TypeScript/JavaScript **`@loom-gateway/sdk`** (`sdk-ts/`, native Fetch + `ReadableStream` SSE for `/v1/chat/completions`, `/v1/responses`, `explainRoute`, and MCP).
+  - Live React 19 + Astryx Operations Console with Dry-Run routing cost explainability, live Online Research Controllers cockpit, YAML policy validator & hot reload, and Virtual API Key / Policy Revision Governance.
+  - Hardened Kubernetes Helm chart ([deploy/helm/loom/](deploy/helm/loom/) with dual PDBs, NetworkPolicies, and Prometheus Operator ServiceMonitor), cross-platform `release.yml` (Linux x86\_64/ARM64, macOS ARM64, GHCR, PyPI wheel), `cargo-deny` supply-chain enforcement, CycloneDX 1.5 SBOM, SRE Runbooks, and automated DR failover drill.
 
 ---
 
@@ -41,7 +46,7 @@ Loom sits in front of cloud and self-hosted LLM endpoints as a drop-in OpenAI-co
 |---|---|
 | ![Overview](docs/assets/screenshots/overview.png) | ![Playground](docs/assets/screenshots/playground.png) |
 
-| Benchmarks & Evaluation | Monitoring & Governance (Provider Pool + YAML Validator) |
+| Benchmarks & Evaluation | Monitoring & Governance (Provider Pool, Online Controllers & Key Governance) |
 |---|---|
 | ![Benchmarks](docs/assets/screenshots/benchmarks.png) | ![Monitoring](docs/assets/screenshots/monitoring.png) |
 
@@ -76,7 +81,7 @@ All measurements below were captured on a 4-vCPU x86\_64 Linux VM (15.6 GiB RAM,
 ## Local Quickstart (Zero API Keys)
 
 ```bash
-# 1. Build stripped release binaries (~9.1 MB proxy, ~3.1 MB mock-upstream)
+# 1. Build stripped release binaries
 cargo build --workspace --release
 
 # 2. Start Redis 7
@@ -98,7 +103,7 @@ Or launch the full containerized stack (with the Operations Console on `:8088`, 
 docker compose -f deploy/docker-compose.yml --profile console up -d --build
 ```
 
-### Lightweight Python SDK (`sdk/`)
+### Lightweight Python (`sdk/`) & Zero-Dep TypeScript (`sdk-ts/`) SDKs
 
 ```python
 from loom_sdk import LoomClient
@@ -108,21 +113,34 @@ with LoomClient("http://127.0.0.1:8080") as client:
     print(resp.loom.tier, resp.loom.cache, resp.loom.actual_cost_usd, resp.loom.cost_saved_usd)
 ```
 
+```ts
+import { LoomClient } from "@loom-gateway/sdk";
+
+const loom = new LoomClient({ baseUrl: "http://127.0.0.1:8080", apiKey: process.env.LOOM_API_KEY });
+const res = await loom.chat({ messages: [{ role: "user", content: "Capital of Japan?" }] }, { speculative: true });
+console.log(res.content, res.receipt.tier, res.receipt.speculativeStatus, res.receipt.netSavedUsd);
+```
+
 ---
 
 ## Verification & Research Commands
 
 ```bash
-# Rust lint & 79 unit + integration tests (including Python<->Rust INT8 student parity)
+# Rust lint & 91 unit + integration tests (multi-cloud SSE, MCP, OTLP, SQLite WAL, hot-swap student, speculative cascade)
 cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
-# Python lint, 47 tests, OOD CI gate, break-even economics, and M8 research frontier
+# Python lint, 52 tests, OOD CI gate, break-even economics, provider contracts, and M8 research frontier
 (cd python && uv sync --frozen && uv run ruff check . && uv run pytest -v -m "not slow_download")
 PYTHONPATH=python uv run --no-project --with pydantic --with numpy --with pyyaml --with tabulate bash -lc '
   python -m loom_eval.ci_gate &&
+  python -m loom_eval.provider_contracts &&
   python -m loom_eval.economics &&
   python -m loom_eval.research.run_all
 '
+
+# TypeScript SDK build & test + standalone Python wheel build
+(cd sdk-ts && npm ci && npm run build && npm test)
+uv build --out-dir /tmp/loom-sdk-dist sdk/
 
 # Automated offline Disaster-Recovery failover drill & CycloneDX SBOM
 python3 scripts/dr_drill.py
@@ -138,7 +156,7 @@ python3 scripts/generate_sbom.py -o sbom.cdx.json
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/API_SPECIFICATION.md](docs/API_SPECIFICATION.md)
 - [docs/KUBERNETES_AND_REDIS_HA.md](docs/KUBERNETES_AND_REDIS_HA.md) · [docs/RUNBOOKS.md](docs/RUNBOOKS.md)
-- [docs/JS_TS_INTEGRATION.md](docs/JS_TS_INTEGRATION.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md)
+- [docs/JS_TS_INTEGRATION.md](docs/JS_TS_INTEGRATION.md) · [sdk-ts/README.md](sdk-ts/README.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md)
 - [planning/LOOM_AUDIT.md](planning/LOOM_AUDIT.md) · [planning/TASK_REGISTRY.json](planning/TASK_REGISTRY.json) · [planning/SESSION_HANDOFF.md](planning/SESSION_HANDOFF.md)
 
 ## License

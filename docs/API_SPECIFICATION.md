@@ -92,3 +92,23 @@ Response:
 - `POST /v1/chat/completions`: OpenAI-compatible deterministic chaos simulator supporting `stream: false` and `stream: true` SSE token streaming driven by `configs/chaos_profile.yaml`.
 - `GET /healthz`: Returns `{"status":"ok","active_profile":"normal|load_bench|chaos_failover"}`.
 - `POST /admin/profile`: Hot-switches active chaos profile with `{"profile": "load_bench"}`.
+
+---
+
+## 4. Enterprise & Wave 1–4 Endpoints (`loom-proxy` v0.4 / v0.5)
+
+| Endpoint | Role | Description |
+| :--- | :--- | :--- |
+| `POST /v1/responses` | Inference | OpenAI Responses API supporting JSON and incremental SSE streaming (`response.created`, `response.output_text.delta`, `response.completed`). |
+| `POST /v1/mcp/tools/list` | Inference | Guardrailed MCP Gateway tool discovery enforcing SSRF checks and tenant allowlists. |
+| `POST /v1/mcp/tools/call` | Inference | Guardrailed MCP tool invocation with indirect prompt-injection quarantine and egress secret redaction. |
+| `GET /admin/keys` | Admin | Lists redacted virtual key metadata (never exposes secrets or SHA-256 digests) and SQLite WAL persistence status. |
+| `POST /admin/keys/rotate` / `revoke` | Admin | Zero-downtime key provisioning/rotation and immediate revocation persisted to SQLite WAL (`LOOM_STATE_DB_PATH`) and Redis distributed sync. |
+| `GET /admin/policy/history` | Metrics | Lists durable SQLite WAL routing policy YAML revision history. |
+| `GET /admin/research/stats` | Metrics | Live telemetry for ACI conformal risk, LinUCB bandit, Lagrangian SLA duals, and guardrailed semantic cache. |
+| `GET/POST /admin/router/weights` | Metrics / Admin | Inspect or atomically hot-swap global / per-tenant embedded INT8 routing student weights via `ArcSwap` / `DashMap`. |
+
+### Additional v0.4 / v0.5 Headers
+- Request: `X-Loom-Speculative: true` (opt-in speculative small-model draft + deterministic verifier), `X-Loom-Min-Tier`, `X-Loom-Region`, `traceparent`.
+- Response: `X-Loom-Speculative: DRAFT_ACCEPTED | ESCALATED`, `X-Loom-Retry-Wasted-Usd`, `X-Loom-Cache-Layer: L1 | L2`, `X-Loom-Tool-Quarantine: active`, `traceparent`.
+

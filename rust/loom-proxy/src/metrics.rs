@@ -1,11 +1,41 @@
+use dashmap::DashSet;
 use prometheus::{
     Counter, CounterVec, Encoder, GaugeVec, Histogram, HistogramOpts, IntCounter, IntGauge, Opts,
     Registry, TextEncoder,
 };
 
+/// Bounds high-cardinality Prometheus label values (`tenant_id`, etc.) to prevent series OOMs (`LOOM-V4-005`).
+pub struct CardinalityGuard {
+    seen: DashSet<String>,
+    max_unique: usize,
+}
+
+impl CardinalityGuard {
+    pub fn new(max_unique: usize) -> Self {
+        Self {
+            seen: DashSet::new(),
+            max_unique: max_unique.max(1),
+        }
+    }
+
+    pub fn normalize<'a>(&self, label: &'a str) -> (&'a str, bool) {
+        if self.seen.contains(label) {
+            return (label, false);
+        }
+        if self.seen.len() < self.max_unique {
+            self.seen.insert(label.to_string());
+            return (label, false);
+        }
+        ("__overflow__", true)
+    }
+}
+
 pub struct LoomMetrics {
     pub registry: Registry,
     pub requests_total: CounterVec,
+    pub tenant_requests_total: CounterVec,
+    pub metric_cardinality_overflow_total: IntCounter,
+    pub tenant_cardinality: CardinalityGuard,
     pub proxy_overhead_ms: Histogram,
     pub decision_latency_ms: Histogram,
     pub cache_hits_total: IntCounter,
@@ -39,6 +69,8 @@ pub struct LoomMetrics {
     pub config_reloads_total: IntCounter,
     pub hedged_requests_total: IntCounter,
     pub hedged_wins_total: IntCounter,
+    pub speculative_draft_accepted_total: IntCounter,
+    pub speculative_escalated_total: IntCounter,
 }
 
 impl LoomMetrics {
@@ -377,13 +409,60 @@ impl LoomMetrics {
         registry
             .register(Box::new(hedged_requests_total.clone()))
             .unwrap();
+        let tenant_requests_total = CounterVec::new(
+            Opts::new(
+                "loom_tenant_requests_total",
+                "Cardinality-bounded per-tenant request count by tier",
+            ),
+            &["tenant", "tier"],
+        )
+        .expect("tenant_requests_total");
+
+        let metric_cardinality_overflow_total = IntCounter::new(
+            "loom_metric_cardinality_overflow_total",
+            "Total high-cardinality label values collapsed into __overflow__",
+        )
+        .expect("metric_cardinality_overflow_total");
+
+        let speculative_draft_accepted_total = IntCounter::new(
+            "loom_speculative_draft_accepted_total",
+            "Total speculative cascade requests served directly from verified small-model draft",
+        )
+        .expect("speculative_draft_accepted_total");
+
+        let speculative_escalated_total = IntCounter::new(
+            "loom_speculative_escalated_total",
+            "Total speculative cascade requests escalated from draft to frontier model",
+        )
+        .expect("speculative_escalated_total");
+
+        let max_tenant_cardinality = std::env::var("LOOM_METRICS_MAX_TENANTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(64);
+
         registry
             .register(Box::new(hedged_wins_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(tenant_requests_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(metric_cardinality_overflow_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(speculative_draft_accepted_total.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(speculative_escalated_total.clone()))
             .unwrap();
 
         Self {
             registry,
             requests_total,
+            tenant_requests_total,
+            metric_cardinality_overflow_total,
+            tenant_cardinality: CardinalityGuard::new(max_tenant_cardinality),
             proxy_overhead_ms,
             decision_latency_ms,
             cache_hits_total,
@@ -417,7 +496,19 @@ impl LoomMetrics {
             config_reloads_total,
             hedged_requests_total,
             hedged_wins_total,
+            speculative_draft_accepted_total,
+            speculative_escalated_total,
         }
+    }
+
+    pub fn record_tenant_request(&self, tenant_id: &str, tier: &str) {
+        let (safe_tenant, overflowed) = self.tenant_cardinality.normalize(tenant_id);
+        if overflowed {
+            self.metric_cardinality_overflow_total.inc();
+        }
+        self.tenant_requests_total
+            .with_label_values(&[safe_tenant, tier])
+            .inc();
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -435,5 +526,21 @@ impl LoomMetrics {
 impl Default for LoomMetrics {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cardinality_guard_bounds_unbounded_tenants_to_overflow() {
+        let guard = CardinalityGuard::new(3);
+        assert_eq!(guard.normalize("t1"), ("t1", false));
+        assert_eq!(guard.normalize("t2"), ("t2", false));
+        assert_eq!(guard.normalize("t3"), ("t3", false));
+        assert_eq!(guard.normalize("t1"), ("t1", false));
+        assert_eq!(guard.normalize("t4"), ("__overflow__", true));
+        assert_eq!(guard.normalize("t5"), ("__overflow__", true));
     }
 }

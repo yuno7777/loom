@@ -27,6 +27,7 @@ from loom_brain.heuristics import (
 from loom_brain.laya_engine import LayaEngine
 from loom_brain.online_controllers import (
     ACIRouterState,
+    LagrangianDualRouter,
     LinUCBRouter,
     default_digital_twin_states,
     extract_bandit_context,
@@ -223,6 +224,9 @@ class UnifiedCascadeConfig:
     bandit_alpha: float = 0.55
     semantic_cache_enabled: bool = False
     semantic_cache_threshold: float = 0.90
+    lagrangian_enabled: bool = False
+    lagrangian_target_cost_usd: float = 0.0022
+    lagrangian_target_ttft_ms: float = 300.0
 
 
 def _env_truthy(name: str) -> bool:
@@ -284,6 +288,12 @@ def load_unified_cascade_config(policy_path: str | None = None) -> UnifiedCascad
         cfg.semantic_cache_enabled = True
     if os.getenv("LOOM_SEMANTIC_CACHE_THRESHOLD"):
         cfg.semantic_cache_threshold = max(0.50, min(0.99, float(os.environ["LOOM_SEMANTIC_CACHE_THRESHOLD"])))
+    if _env_truthy("LOOM_ENABLE_LAGRANGIAN"):
+        cfg.lagrangian_enabled = True
+    if os.getenv("LOOM_TARGET_COST_USD"):
+        cfg.lagrangian_target_cost_usd = max(0.00001, float(os.environ["LOOM_TARGET_COST_USD"]))
+    if os.getenv("LOOM_TARGET_TTFT_MS"):
+        cfg.lagrangian_target_ttft_ms = max(10.0, float(os.environ["LOOM_TARGET_TTFT_MS"]))
     return cfg
 
 
@@ -402,6 +412,10 @@ class DecisionCascade:
         )
         self.bandit_router = LinUCBRouter(dim=8, alpha=self.config.bandit_alpha)
         self.bandit_twin_states = default_digital_twin_states()
+        self.lagrangian = LagrangianDualRouter(
+            target_cost_usd=self.config.lagrangian_target_cost_usd,
+            target_ttft_ms=self.config.lagrangian_target_ttft_ms,
+        )
         self.semantic_cache = GuardrailedSemanticCache(
             enabled=self.config.semantic_cache_enabled,
             similarity_threshold=self.config.semantic_cache_threshold,
@@ -484,7 +498,7 @@ class DecisionCascade:
         )
 
     def record_feedback(self, req: FeedbackRequest) -> FeedbackResponse:
-        """Applies online ACI risk-control and LinUCB contextual bandit updates from production feedback."""
+        """Applies online ACI risk-control, LinUCB bandit, and Lagrangian dual updates from production feedback."""
         aci_updated = False
         aci_under: bool | None = None
         aci_alpha: float | None = None
@@ -512,6 +526,20 @@ class DecisionCascade:
             bandit_updated = True
             bandit_reward = round(reward, 4)
 
+        lag_updated = False
+        lag_c: float | None = None
+        lag_l: float | None = None
+        if self.config.lagrangian_enabled and (
+            req.observed_cost_usd is not None or req.observed_ttft_ms is not None
+        ):
+            lc, ll = self.lagrangian.update(
+                observed_cost_usd=req.observed_cost_usd,
+                observed_ttft_ms=req.observed_ttft_ms,
+            )
+            lag_updated = True
+            lag_c = round(lc, 4)
+            lag_l = round(ll, 6)
+
         return FeedbackResponse(
             status="recorded",
             aci_updated=aci_updated,
@@ -519,10 +547,13 @@ class DecisionCascade:
             aci_alpha_t=aci_alpha,
             bandit_updated=bandit_updated,
             bandit_reward=bandit_reward,
+            lagrangian_updated=lag_updated,
+            lagrangian_lambda_cost=lag_c,
+            lagrangian_lambda_latency=lag_l,
         )
 
     def research_stats(self) -> dict[str, Any]:
-        """Returns live runtime telemetry for graduated M8 research controllers."""
+        """Returns live runtime telemetry for graduated M8 / Wave 4 research controllers."""
         return {
             "aci": {
                 "enabled": self.config.aci_enabled,
@@ -531,6 +562,10 @@ class DecisionCascade:
             "bandit": {
                 "enabled": self.config.bandit_enabled,
                 **self.bandit_router.snapshot(),
+            },
+            "lagrangian": {
+                "enabled": self.config.lagrangian_enabled,
+                **self.lagrangian.snapshot(),
             },
             "semantic_cache": {
                 "enabled": self.semantic_cache.enabled,
@@ -667,6 +702,16 @@ class DecisionCascade:
                 bandit_arm, _ = self.bandit_router.select_arm(ctx)
                 chosen_tier = bandit_arm  # type: ignore[assignment]
                 chosen_source = "linucb_bandit"
+                chosen_conf = max(0.5, float(fast_pred.probabilities.get(chosen_tier, fast_pred.confidence)))
+
+            # Opt-in Joint Multi-Objective Primal-Dual Lagrangian SLA Router (LOOM-V4-013)
+            if self.config.lagrangian_enabled and fast_pred.stage0_reason is None and fast_pred.probabilities:
+                est_toks = req.metadata.estimated_prompt_tokens if req.metadata else max(64, len(prompt_text) // 4)
+                lag_tier, _ = self.lagrangian.select_tier(
+                    fast_pred.probabilities, est_prompt_tokens=est_toks
+                )
+                chosen_tier = lag_tier  # type: ignore[assignment]
+                chosen_source = "lagrangian_dual"
                 chosen_conf = max(0.5, float(fast_pred.probabilities.get(chosen_tier, fast_pred.confidence)))
 
             # Opt-in Online ACI Conformal Risk Control safety envelope

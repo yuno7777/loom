@@ -9,23 +9,31 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { TextArea } from "@astryxdesign/core/TextArea";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Table, pixel, proportional } from "@astryxdesign/core/Table";
 import type { TableColumn } from "@astryxdesign/core/Table";
 import { Icon } from "@astryxdesign/core/Icon";
-import { ArrowPathIcon, CheckCircleIcon } from "@heroicons/react/24/outline";
+import { ArrowPathIcon, CheckCircleIcon, KeyIcon } from "@heroicons/react/24/outline";
 
 import {
   reloadPolicyYaml,
+  revokeAdminKey,
+  rotateAdminKey,
   switchChaosProfile,
   validatePolicyYaml,
+  type AdminKeysSnapshot,
   type BrainHealth,
   type ParsedPrometheusMetrics,
+  type PolicyHistorySnapshot,
+  type PolicyRevisionRecord,
   type PolicyValidationResult,
   type ProviderEndpointHealth,
   type ProvidersHealthSnapshot,
   type ProxyHealth,
+  type ResearchStatsSnapshot,
+  type SanitizedKeyView,
   type UpstreamHealth,
 } from "../api/loomApi";
 
@@ -36,6 +44,9 @@ interface MonitoringViewProps {
   upstreamHealth: UpstreamHealth | null;
   metrics: ParsedPrometheusMetrics | null;
   providersHealth: ProvidersHealthSnapshot | null;
+  researchStats: ResearchStatsSnapshot | null;
+  adminKeys: AdminKeysSnapshot | null;
+  policyHistory: PolicyHistorySnapshot | null;
   isRefreshing: boolean;
   onRefresh: () => void;
 }
@@ -50,6 +61,25 @@ interface EndpointRow extends Record<string, unknown> {
   ewmaTtftMs: string;
   inflight: number;
   gpuKvUsage: string;
+}
+
+interface KeyRow extends Record<string, unknown> {
+  id: string;
+  keyId: string;
+  tenantId: string;
+  role: string;
+  budget: string;
+  rpm: string;
+  status: string;
+  revoked: boolean;
+}
+
+interface RevisionRow extends Record<string, unknown> {
+  id: string;
+  version: string;
+  actor: string;
+  createdAt: string;
+  preview: string;
 }
 
 const SAMPLE_POLICY_YAML = `version: "2.0"
@@ -98,6 +128,9 @@ export function MonitoringView({
   upstreamHealth,
   metrics,
   providersHealth,
+  researchStats,
+  adminKeys,
+  policyHistory,
   isRefreshing,
   onRefresh,
 }: MonitoringViewProps) {
@@ -109,6 +142,16 @@ export function MonitoringView({
   const [validationResult, setValidationResult] = useState<PolicyValidationResult | null>(null);
   const [reloadNotice, setReloadNotice] = useState<string | null>(null);
   const [isReloadConfirmOpen, setIsReloadConfirmOpen] = useState(false);
+
+  // Virtual API key provisioning & revocation state (LOOM-V4-010)
+  const [newKeyId, setNewKeyId] = useState("");
+  const [newTenantId, setNewTenantId] = useState("");
+  const [newKeyRole, setNewKeyRole] = useState<"inference" | "metrics" | "admin">("inference");
+  const [newKeySecret, setNewKeySecret] = useState("");
+  const [newKeyBudget, setNewKeyBudget] = useState("");
+  const [newKeyRpm, setNewKeyRpm] = useState("");
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  const [pendingRevokeKeyId, setPendingRevokeKeyId] = useState<string | null>(null);
 
   const isLive = metrics !== null || providersHealth !== null;
   const activeProfile = upstreamHealth?.active_profile ?? "normal";
@@ -156,6 +199,170 @@ export function MonitoringView({
       setReloadNotice(`Reload rejected (active policy preserved): ${res.error ?? "invalid schema"}`);
     }
   };
+
+  const handleProvisionKey = async () => {
+    setKeyNotice(null);
+    if (!newKeyId.trim() || !newTenantId.trim() || !newKeySecret.trim()) {
+      setKeyNotice("Key ID, Tenant ID, and Secret (or sha256:<64-hex>) are required.");
+      return;
+    }
+    const parsedBudget = newKeyBudget.trim() ? Number.parseFloat(newKeyBudget) : undefined;
+    const parsedRpm = newKeyRpm.trim() ? Number.parseInt(newKeyRpm, 10) : undefined;
+    const res = await rotateAdminKey(
+      {
+        new_key_id: newKeyId.trim(),
+        tenant_id: newTenantId.trim(),
+        role: newKeyRole,
+        secret_or_sha256: newKeySecret.trim(),
+        max_budget_usd: parsedBudget && !Number.isNaN(parsedBudget) ? parsedBudget : undefined,
+        rate_limit_rpm: parsedRpm && !Number.isNaN(parsedRpm) ? parsedRpm : undefined,
+      },
+      apiKey,
+    );
+    if (!res) {
+      setKeyNotice("Key provisioning failed: loom-proxy unreachable or Admin key required.");
+      return;
+    }
+    if (res.status === "rotated") {
+      setKeyNotice(`Provisioned virtual key "${res.new_key_id}" (SHA-256 stored only).`);
+      setNewKeyId("");
+      setNewTenantId("");
+      setNewKeySecret("");
+      setNewKeyBudget("");
+      setNewKeyRpm("");
+      onRefresh();
+    } else {
+      setKeyNotice(`Provisioning rejected: ${res.error?.message ?? "invalid request"}`);
+    }
+  };
+
+  const handleConfirmRevokeKey = async () => {
+    if (!pendingRevokeKeyId) return;
+    const targetId = pendingRevokeKeyId;
+    setPendingRevokeKeyId(null);
+    const res = await revokeAdminKey(targetId, apiKey);
+    if (res?.revoked) {
+      setKeyNotice(`Revoked virtual key "${targetId}" immediately.`);
+      onRefresh();
+    } else {
+      setKeyNotice(`Failed to revoke key "${targetId}" (Admin auth required or key not found).`);
+    }
+  };
+
+  const keyRows: KeyRow[] = (adminKeys?.keys ?? []).map((k: SanitizedKeyView) => ({
+    id: k.key_id,
+    keyId: k.key_id,
+    tenantId: k.tenant_id,
+    role: k.role,
+    budget: k.max_budget_usd !== null ? `$${k.max_budget_usd.toFixed(2)}` : "Unlimited",
+    rpm: k.rate_limit_rpm !== null ? `${k.rate_limit_rpm}/min` : "Default",
+    status: k.revoked ? "revoked" : k.expired ? "expired" : "active",
+    revoked: k.revoked,
+  }));
+
+  const keyColumns: TableColumn<KeyRow>[] = [
+    {
+      key: "keyId",
+      header: "Key ID",
+      width: pixel(170),
+      renderCell: (r) => <Text type="code">{r.keyId}</Text>,
+    },
+    { key: "tenantId", header: "Tenant", width: pixel(130) },
+    {
+      key: "role",
+      header: "Role",
+      width: pixel(105),
+      renderCell: (r) => <Badge label={r.role} variant={r.role === "admin" ? "warning" : "neutral"} />,
+    },
+    {
+      key: "budget",
+      header: "Max Budget",
+      width: pixel(110),
+      renderCell: (r) => (
+        <Text type="supporting" hasTabularNumbers>
+          {r.budget}
+        </Text>
+      ),
+    },
+    {
+      key: "rpm",
+      header: "RPM Cap",
+      width: pixel(100),
+      renderCell: (r) => (
+        <Text type="supporting" hasTabularNumbers>
+          {r.rpm}
+        </Text>
+      ),
+    },
+    {
+      key: "status",
+      header: "Status",
+      width: pixel(110),
+      renderCell: (r) => (
+        <HStack gap={1.5} vAlign="center">
+          <StatusDot
+            variant={r.status === "active" ? "success" : r.status === "expired" ? "warning" : "error"}
+            label={r.status}
+          />
+          <Text type="supporting">{r.status}</Text>
+        </HStack>
+      ),
+    },
+    {
+      key: "revoked",
+      header: "Action",
+      width: proportional(1),
+      renderCell: (r) =>
+        r.revoked ? (
+          <Text type="supporting" color="secondary">
+            Revoked
+          </Text>
+        ) : (
+          <Button
+            label="Revoke"
+            variant="secondary"
+            size="sm"
+            onClick={() => setPendingRevokeKeyId(r.keyId)}
+          />
+        ),
+    },
+  ];
+
+  const revisionRows: RevisionRow[] = (policyHistory?.revisions ?? []).map(
+    (rev: PolicyRevisionRecord) => ({
+      id: `${rev.id}`,
+      version: rev.version,
+      actor: rev.actor,
+      createdAt: new Date(rev.created_at_unix * 1000).toISOString(),
+      preview: rev.yaml_preview.replace(/\s+/g, " ").slice(0, 96),
+    }),
+  );
+
+  const revisionColumns: TableColumn<RevisionRow>[] = [
+    {
+      key: "version",
+      header: "Version",
+      width: pixel(110),
+      renderCell: (r) => <Badge label={`v${r.version}`} variant="neutral" />,
+    },
+    {
+      key: "actor",
+      header: "Actor",
+      width: pixel(140),
+      renderCell: (r) => <Text type="code">{r.actor}</Text>,
+    },
+    {
+      key: "createdAt",
+      header: "Timestamp (UTC)",
+      width: pixel(210),
+      renderCell: (r) => (
+        <Text type="supporting" hasTabularNumbers>
+          {r.createdAt}
+        </Text>
+      ),
+    },
+    { key: "preview", header: "Policy Preview", width: proportional(1) },
+  ];
 
   const endpointRows: EndpointRow[] = (providersHealth?.endpoints ?? []).map(
     (ep: ProviderEndpointHealth, idx: number) => ({
@@ -482,6 +689,56 @@ export function MonitoringView({
         )}
       </Grid>
 
+      {/* Live Online Research Controllers Cockpit (LOOM-V4-002 / LOOM-V4-013) */}
+      <Card padding={5}>
+        <VStack gap={4}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <VStack gap={0.5}>
+              <Heading level={4} accessibilityLevel={2}>
+                Online research controllers (ACI · LinUCB · Lagrangian · Semantic Cache)
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Closed-loop feedback from loom-proxy → POST /v1/feedback observed live via GET /admin/research/stats.
+              </Text>
+            </VStack>
+            <Badge
+              label={researchStats ? "LIVE" : "OFFLINE"}
+              variant={researchStats ? "success" : "neutral"}
+            />
+          </HStack>
+          <MetadataList columns={4}>
+            <MetadataListItem label="ACI Conformal Risk">
+              <Text type="body" hasTabularNumbers>
+                {researchStats
+                  ? `${researchStats.aci.enabled ? "ON" : "OFF"} · α=${researchStats.aci.alpha_t.toFixed(3)} · q̂=${researchStats.aci.current_q_hat.toFixed(2)}`
+                  : "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="LinUCB Bandit">
+              <Text type="body" hasTabularNumbers>
+                {researchStats
+                  ? `${researchStats.bandit.enabled ? "ON" : "OFF"} · ${researchStats.bandit.updates_total} updates`
+                  : "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Guardrailed Semantic Cache">
+              <Text type="body" hasTabularNumbers>
+                {researchStats
+                  ? `${researchStats.semantic_cache.enabled ? "ON" : "OFF"} · ${researchStats.semantic_cache.hits} hits / ${researchStats.semantic_cache.guardrail_bypasses} guarded`
+                  : "—"}
+              </Text>
+            </MetadataListItem>
+            <MetadataListItem label="Lagrangian SLA Duals">
+              <Text type="body" hasTabularNumbers>
+                {researchStats?.lagrangian
+                  ? `${researchStats.lagrangian.enabled ? "ON" : "OFF"} · λc=${researchStats.lagrangian.lambda_cost.toFixed(2)} · λl=${researchStats.lagrangian.lambda_latency.toFixed(2)}`
+                  : "Standby"}
+              </Text>
+            </MetadataListItem>
+          </MetadataList>
+        </VStack>
+      </Card>
+
       {/* Live Routing Policy YAML Validator & Atomic Hot Reload (LOOM-UI-004) */}
       <Card padding={5}>
         <VStack gap={4}>
@@ -539,6 +796,130 @@ export function MonitoringView({
         </VStack>
       </Card>
 
+      {/* Virtual API Keys & Durable SQLite WAL Policy History (LOOM-V4-010) */}
+      <Card padding={5}>
+        <VStack gap={4}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <VStack gap={0.5}>
+              <Heading level={4} accessibilityLevel={2}>
+                Virtual API keys &amp; policy revision history
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Redacted metadata from GET /admin/keys &amp; GET /admin/policy/history (secrets are SHA-256 hashed and never returned).
+              </Text>
+            </VStack>
+            <HStack gap={2}>
+              <Badge
+                label={adminKeys?.store_enabled ? "SQLite WAL Durable" : "In-Memory"}
+                variant={adminKeys?.store_enabled ? "success" : "neutral"}
+              />
+              <Badge
+                label={adminKeys ? `${keyRows.length} keys` : "OFFLINE"}
+                variant={adminKeys ? "success" : "neutral"}
+              />
+            </HStack>
+          </HStack>
+
+          <Grid columns={{ minWidth: 180, max: 3, repeat: "fit" }} gap={3}>
+            <TextInput
+              label="New Key ID"
+              value={newKeyId}
+              onChange={setNewKeyId}
+              placeholder="acme-prod-v2"
+              width="100%"
+            />
+            <TextInput
+              label="Tenant ID"
+              value={newTenantId}
+              onChange={setNewTenantId}
+              placeholder="acme"
+              width="100%"
+            />
+            <TextInput
+              label="Secret or sha256:<hex>"
+              value={newKeySecret}
+              onChange={setNewKeySecret}
+              type="password"
+              placeholder="sk-loom-..."
+              width="100%"
+            />
+            <TextInput
+              label="Max Budget USD (optional)"
+              value={newKeyBudget}
+              onChange={setNewKeyBudget}
+              placeholder="25.00"
+              width="100%"
+            />
+            <TextInput
+              label="Rate Limit RPM (optional)"
+              value={newKeyRpm}
+              onChange={setNewKeyRpm}
+              placeholder="120"
+              width="100%"
+            />
+            <VStack gap={1}>
+              <Text type="supporting" color="secondary">
+                Role
+              </Text>
+              <SegmentedControl
+                label="Virtual key role"
+                value={newKeyRole}
+                onChange={(v) => setNewKeyRole(v as "inference" | "metrics" | "admin")}
+                size="sm"
+              >
+                <SegmentedControlItem value="inference" label="inference" />
+                <SegmentedControlItem value="metrics" label="metrics" />
+                <SegmentedControlItem value="admin" label="admin" />
+              </SegmentedControl>
+            </VStack>
+          </Grid>
+
+          <HStack hAlign="end">
+            <Button
+              label="Provision / rotate key"
+              variant="primary"
+              size="sm"
+              icon={<Icon icon={KeyIcon} size="sm" />}
+              onClick={() => void handleProvisionKey()}
+            />
+          </HStack>
+
+          {keyNotice && <Banner status="info" title={keyNotice} />}
+
+          {keyRows.length > 0 ? (
+            <Table<KeyRow>
+              data={keyRows}
+              columns={keyColumns}
+              idKey="id"
+              density="compact"
+              dividers="rows"
+              hasHover
+            />
+          ) : (
+            <Text type="supporting" color="secondary">
+              {adminKeys
+                ? `No virtual keys provisioned yet (auth_mode: ${adminKeys.auth_mode}).`
+                : "Connect loom-proxy with an Admin key (or disabled_local mode) to inspect virtual keys."}
+            </Text>
+          )}
+
+          {revisionRows.length > 0 && (
+            <VStack gap={2}>
+              <Heading level={5} accessibilityLevel={3}>
+                Recent SQLite WAL policy revisions
+              </Heading>
+              <Table<RevisionRow>
+                data={revisionRows}
+                columns={revisionColumns}
+                idKey="id"
+                density="compact"
+                dividers="rows"
+              />
+            </VStack>
+          )}
+        </VStack>
+      </Card>
+
       {/* Confirmation Dialog for Chaos Profile Switch (LOOM-UI-003) */}
       <AlertDialog
         isOpen={pendingProfile !== null}
@@ -561,6 +942,19 @@ export function MonitoringView({
         actionLabel="Apply reload"
         actionVariant="primary"
         onAction={handleConfirmReload}
+      />
+
+      {/* Confirmation Dialog for Immediate Virtual Key Revocation (LOOM-V4-010) */}
+      <AlertDialog
+        isOpen={pendingRevokeKeyId !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingRevokeKeyId(null);
+        }}
+        title={`Revoke virtual API key "${pendingRevokeKeyId ?? ""}"?`}
+        description="Revocation takes effect immediately across all requests and is persisted to SQLite WAL / Redis distributed sync when enabled."
+        actionLabel="Revoke key"
+        actionVariant="destructive"
+        onAction={() => void handleConfirmRevokeKey()}
       />
     </VStack>
   );

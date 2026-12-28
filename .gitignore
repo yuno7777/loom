@@ -16,9 +16,11 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Frontend
+# Frontend & TypeScript SDK
 frontend/node_modules/
 frontend/dist/
+sdk-ts/node_modules/
+sdk-ts/dist/
 *.tsbuildinfo
 
 # Generated benchmark corpus (large files) & compiled loadgen

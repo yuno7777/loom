@@ -222,6 +222,133 @@ export async function fetchAdminTraces(apiKey?: string): Promise<BillingTraceEve
   return data ? data.traces : null;
 }
 
+export interface ResearchStatsSnapshot {
+  aci: {
+    enabled: boolean;
+    alpha_target: number;
+    alpha_t: number;
+    current_q_hat: number;
+    decisions_total: number;
+    escalations_total: number;
+    feedback_updates_total: number;
+    observed_under_routings: number;
+  };
+  bandit: {
+    enabled: boolean;
+    alpha: number;
+    updates_total: number;
+    arm_selections: Record<string, number>;
+  };
+  semantic_cache: {
+    enabled: boolean;
+    similarity_threshold: number;
+    lookups: number;
+    hits: number;
+    misses: number;
+    guardrail_bypasses: number;
+  };
+  lagrangian?: {
+    enabled: boolean;
+    target_cost_usd: number;
+    target_ttft_ms: number;
+    lambda_cost: number;
+    lambda_latency: number;
+    updates_total: number;
+  };
+}
+
+export async function fetchResearchStats(apiKey?: string): Promise<ResearchStatsSnapshot | null> {
+  const viaProxy = await safeJson<ResearchStatsSnapshot>("/api/proxy/admin/research/stats", {
+    headers: authHeaders(apiKey),
+  });
+  if (viaProxy) return viaProxy;
+  return safeJson<ResearchStatsSnapshot>("/api/brain/v1/research/stats");
+}
+
+export interface SanitizedKeyView {
+  key_id: string;
+  tenant_id: string;
+  role: "inference" | "metrics" | "admin" | string;
+  soft_budget_usd: number | null;
+  max_budget_usd: number | null;
+  rate_limit_rpm: number | null;
+  rate_limit_tpm: number | null;
+  cache_namespace: string;
+  expires_at_epoch_secs: number | null;
+  expired: boolean;
+  revoked: boolean;
+}
+
+export interface AdminKeysSnapshot {
+  store_enabled: boolean;
+  auth_mode: string;
+  keys: SanitizedKeyView[];
+}
+
+export interface PolicyRevisionRecord {
+  id: number;
+  version: string;
+  actor: string;
+  created_at_unix: number;
+  yaml_preview: string;
+}
+
+export interface PolicyHistorySnapshot {
+  store_enabled: boolean;
+  revisions: PolicyRevisionRecord[];
+}
+
+export async function fetchAdminKeys(apiKey?: string): Promise<AdminKeysSnapshot | null> {
+  return safeJson<AdminKeysSnapshot>("/api/proxy/admin/keys", {
+    headers: authHeaders(apiKey),
+  });
+}
+
+export async function fetchPolicyHistory(apiKey?: string): Promise<PolicyHistorySnapshot | null> {
+  return safeJson<PolicyHistorySnapshot>("/api/proxy/admin/policy/history", {
+    headers: authHeaders(apiKey),
+  });
+}
+
+export async function rotateAdminKey(
+  payload: {
+    new_key_id: string;
+    tenant_id: string;
+    role: "inference" | "metrics" | "admin";
+    secret_or_sha256: string;
+    max_budget_usd?: number;
+    rate_limit_rpm?: number;
+  },
+  apiKey?: string,
+): Promise<{ status?: string; new_key_id?: string; error?: { message?: string } } | null> {
+  try {
+    const res = await fetch("/api/proxy/admin/keys/rotate", {
+      method: "POST",
+      headers: authHeaders(apiKey, { "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(4000),
+    });
+    return (await res.json()) as {
+      status?: string;
+      new_key_id?: string;
+      error?: { message?: string };
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function revokeAdminKey(
+  keyId: string,
+  apiKey?: string,
+): Promise<{ key_id: string; revoked: boolean } | null> {
+  return safeJson<{ key_id: string; revoked: boolean }>("/api/proxy/admin/keys/revoke", {
+    method: "POST",
+    headers: authHeaders(apiKey, { "Content-Type": "application/json" }),
+    body: JSON.stringify({ key_id: keyId }),
+  });
+}
+
 export async function validatePolicyYaml(
   yaml: string,
   apiKey?: string,

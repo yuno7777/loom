@@ -2,6 +2,26 @@
 
 All notable changes to Loom are documented in this file. The format adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0 / 0.5.0] - 2026-12-28
+
+### Added
+- **Wave 1 — Operational Closure & Modularization (`LOOM-V4-001`..`003`):**
+  - Hardened `.github/workflows/release.yml` with portable Linux/macOS SHA-256 checksums, native ARM64 Linux (`ubuntu-24.04-arm`), standalone Python `loom-sdk` sdist/wheel publishing, and tag-gated GHCR container pushes.
+  - Closed the live proxy→brain online feedback loop (`RouterClient::emit_feedback` with 64-permit semaphore & 0 ms hot-path overhead), exposed `GET /admin/research/stats`, and added the live Online Research Controllers cockpit to the Astryx Console.
+  - Decomposed the monolithic `proxy.rs` into modular `rust/loom-proxy/src/proxy/{mod,state,admin,openai_compat,chat}.rs`.
+- **Wave 2 — Multi-Cloud Streaming, Guardrailed MCP, OTLP & Redis TLS/HA (`LOOM-V4-004`..`008`):**
+  - Added incremental SSE translation (`ProviderStreamTranslator`) for Anthropic `/v1/messages`, Google Gemini / Vertex AI (`:streamGenerateContent?alt=sse`), and pure-Rust AWS Bedrock ConverseStream binary EventStream (`application/vnd.amazon.eventstream` + SigV4) → canonical OpenAI SSE, plus explicit model/tier pinning with edge safety intact.
+  - Upgraded `POST /v1/responses` for incremental SSE streaming and added the **Guardrailed MCP Tool Gateway** (`POST /v1/mcp/tools/list`, `POST /v1/mcp/tools/call`) with SSRF validation, tenant/tool allowlists, indirect prompt-injection quarantine, and secret redaction.
+  - Added native async-batched OTLP/HTTP GenAI span export (`LOOM_OTLP_ENDPOINT`) in both Rust and Python, Prometheus `CardinalityGuard` (`__overflow__` cap), `rediss://` TLS + Sentinel/Cluster topology config + single-RTT atomic Lua sliding-window distributed rate limiting, and offline wire-contract verification for all 8 provider adapters (`python -m loom_eval.provider_contracts`).
+- **Wave 3 — Enterprise Control-Plane Persistence, Helm Hardening & Multi-Language SDKs (`LOOM-V4-009`..`011`):**
+  - Hardened the Helm chart (`deploy/helm/loom/` v0.4.0) with dual PDBs, NetworkPolicies, Prometheus Operator `ServiceMonitor`, and Service labels, plus CI `helm lint` + `helm template` validation.
+  - Added optional SQLite WAL control-plane persistence (`LOOM_STATE_DB_PATH`) durably storing SHA-256 virtual API keys, revocations, YAML policy revision history (`GET /admin/policy/history`), and audit events across restarts, plus redacted `GET /admin/keys` and Console Key Governance UI.
+  - Shipped zero-dependency TypeScript/JavaScript **`@loom-gateway/sdk`** (`sdk-ts/`), fixed standalone `loom-sdk` sdist→wheel builds via `sdk/hatch_build.py` (6.7 KB wheel), and added `cargo-deny` + Helm/SDK CI gates.
+- **Wave 4 — Research Runtime Breakthroughs (`LOOM-V4-012`..`014`):**
+  - Upgraded Rust's embedded 12.6 KB INT8 neural student to lock-free `ArcSwap` global + `DashMap` per-tenant live hot-swapping (`GET/POST /admin/router/weights`) paired with the `python -m loom_eval.distill_cli` JSONL self-distillation pipeline.
+  - Graduated the **Joint Multi-Objective Primal-Dual Lagrangian SLA Router** (`LagrangianDualRouter`, `LOOM_ENABLE_LAGRANGIAN=true`) into live `loom_brain` routing and closed-loop feedback adaptation.
+  - Implemented **Production Speculative Small-Model Cascade** (`speculative_cascade` policy & `X-Loom-Speculative: true`) in Rust with deterministic draft verification (`DRAFT_ACCEPTED` / `ESCALATED`) and honest draft spend tracking in `X-Loom-Retry-Wasted-Usd` & `loom_retry_wasted_usd_total`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
