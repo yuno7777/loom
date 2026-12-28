@@ -35,4 +35,4 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 [dev-dependencies]
 wiremock = "0.6"
 http-body-util = "0.1"
-mock-upstream = { path = "../mock-upstream" }
+mock-upstream = { version = "0.2.0", path = "../mock-upstream" }
