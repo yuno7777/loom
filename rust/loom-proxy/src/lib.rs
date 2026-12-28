@@ -19,6 +19,7 @@ pub mod router_client;
 pub mod security;
 pub mod sigv4;
 pub mod sse;
+pub mod store;
 pub mod tls;
 pub mod tokenizer;
 pub mod types;
@@ -30,10 +31,10 @@ use std::sync::Arc;
 use crate::auth::build_cors_layer;
 use crate::mcp::{mcp_tools_call, mcp_tools_list};
 use crate::proxy::{
-    admin_audit_log, admin_cache_purge, admin_decide_explain, admin_policy, admin_policy_validate,
-    admin_providers_health, admin_reload_policy, admin_research_stats, admin_revoke_key,
-    admin_rotate_key, admin_traces, chat_completions, embeddings, healthz, list_models,
-    metrics_handler, readyz, responses, ProxyState,
+    admin_audit_log, admin_cache_purge, admin_decide_explain, admin_list_keys, admin_policy,
+    admin_policy_history, admin_policy_validate, admin_providers_health, admin_reload_policy,
+    admin_research_stats, admin_revoke_key, admin_rotate_key, admin_traces, chat_completions,
+    embeddings, healthz, list_models, metrics_handler, readyz, responses, ProxyState,
 };
 
 pub fn build_router(state: Arc<ProxyState>) -> Router {
@@ -45,11 +46,13 @@ pub fn build_router(state: Arc<ProxyState>) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/mcp/tools/list", post(mcp_tools_list))
         .route("/v1/mcp/tools/call", post(mcp_tools_call))
+        .route("/admin/keys", get(admin_list_keys))
         .route("/admin/keys/revoke", post(admin_revoke_key))
         .route("/admin/keys/rotate", post(admin_rotate_key))
         .route("/admin/audit", get(admin_audit_log))
         .route("/admin/reload", post(admin_reload_policy))
         .route("/admin/policy", get(admin_policy))
+        .route("/admin/policy/history", get(admin_policy_history))
         .route("/admin/policy/validate", post(admin_policy_validate))
         .route("/admin/providers/health", get(admin_providers_health))
         .route("/admin/research/stats", get(admin_research_stats))

@@ -2,7 +2,7 @@ proxy:
   replicaCount: 2
   image:
     repository: ghcr.io/yuno7777/loom-proxy
-    tag: "0.2.0"
+    tag: "0.4.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -36,7 +36,7 @@ brain:
   replicaCount: 2
   image:
     repository: ghcr.io/yuno7777/loom-brain
-    tag: "0.2.0"
+    tag: "0.4.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -53,10 +53,26 @@ brain:
     minReplicas: 2
     maxReplicas: 12
     targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
   env:
     LOOM_ROUTING_MODE: "fast_first"
     LOOM_DEVICE: "cpu"
     LOOM_LOG_FORMAT: "json"
+
+networkPolicy:
+  enabled: false
+  allowExternalEgressPorts:
+    - 443
+    - 6379
+    - 6380
+
+serviceMonitor:
+  enabled: false
+  interval: "15s"
+  scrapeTimeout: "10s"
+  labels: {}
 
 redis:
   # Point to managed Redis Enterprise, Elasticache, Memorystore, or Redis Sentinel HA endpoint (rediss:// supported)
@@ -71,6 +87,7 @@ routingPolicyYaml: |
   baseline_tier: frontier_reasoning
   cascade:
     local_confidence_threshold: 0.85
+    block_on_prompt_injection: true
     injection_probability_threshold: 0.70
     brain_timeout_ms: 800
     safe_default_tier: local_medium
@@ -84,6 +101,7 @@ routingPolicyYaml: |
   circuit_breaker:
     failure_threshold: 5
     recovery_timeout_ms: 15000
+    half_open_max_probes: 2
   tiers:
     local_small:
       model_id: loom-local-small-8b

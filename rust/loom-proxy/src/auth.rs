@@ -40,6 +40,22 @@ pub struct VirtualKeyRecord {
     pub revoked: bool,
 }
 
+/// Redacted view of a virtual API key safe for admin API responses and console display.
+#[derive(Debug, Clone, Serialize)]
+pub struct SanitizedKeyView {
+    pub key_id: String,
+    pub tenant_id: String,
+    pub role: KeyRole,
+    pub soft_budget_usd: Option<f64>,
+    pub max_budget_usd: Option<f64>,
+    pub rate_limit_rpm: Option<u32>,
+    pub rate_limit_tpm: Option<u64>,
+    pub cache_namespace: String,
+    pub expires_at_epoch_secs: Option<u64>,
+    pub expired: bool,
+    pub revoked: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TenantContext {
     pub tenant_id: String,
@@ -198,6 +214,60 @@ impl AuthConfig {
             guard.push(new_record);
         }
         self.record_audit("key_rotate", actor_key_id, &tenant, &new_id, "active");
+    }
+
+    /// Returns a redacted metadata view of all registered virtual keys (never exposes secrets or hashes).
+    pub fn list_keys_sanitized(&self) -> Vec<SanitizedKeyView> {
+        let now = now_epoch_secs();
+        let Ok(guard) = self.keys.read() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .map(|rec| SanitizedKeyView {
+                key_id: rec.key_id.clone(),
+                tenant_id: rec.tenant_id.clone(),
+                role: rec.role,
+                soft_budget_usd: rec.soft_budget_usd,
+                max_budget_usd: rec.max_budget_usd,
+                rate_limit_rpm: rec.rate_limit_rpm,
+                rate_limit_tpm: rec.rate_limit_tpm,
+                cache_namespace: rec.cache_namespace.clone(),
+                expires_at_epoch_secs: rec.expires_at_epoch_secs,
+                expired: rec
+                    .expires_at_epoch_secs
+                    .map(|exp| now >= exp)
+                    .unwrap_or(false),
+                revoked: rec.revoked,
+            })
+            .collect()
+    }
+
+    /// Returns a cloned VirtualKeyRecord by key_id for persistence synchronization.
+    pub fn get_key_record(&self, key_id: &str) -> Option<VirtualKeyRecord> {
+        self.keys
+            .read()
+            .ok()?
+            .iter()
+            .find(|r| r.key_id == key_id)
+            .cloned()
+    }
+
+    /// Hydrates persisted virtual keys from SQLite WAL store on startup.
+    /// Existing env-loaded keys with the same `key_id` are updated so persisted revocations/rotations survive restarts.
+    pub fn hydrate_persisted_keys(&self, records: Vec<VirtualKeyRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.keys.write() {
+            for rec in records {
+                if let Some(existing) = guard.iter_mut().find(|k| k.key_id == rec.key_id) {
+                    *existing = rec;
+                } else {
+                    guard.push(rec);
+                }
+            }
+        }
     }
 
     /// Loads authentication settings from `LOOM_AUTH_MODE`, `LOOM_API_KEYS`, and `LOOM_METRICS_TOKEN`.

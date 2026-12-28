@@ -24,6 +24,7 @@ use crate::otel::OtelSpanExporter;
 use crate::providers::ProviderRegistry;
 use crate::router_client::RouterClient;
 use crate::security::TenantRateLimiter;
+use crate::store::ControlPlaneStore;
 use crate::tls::TlsClientConfig;
 
 /// Tracks in-flight HTTP handlers and spawned SSE tasks for graceful shutdown draining (LOOM-RUST-007).
@@ -122,6 +123,7 @@ pub struct ProxyState {
     pub billing_sink: BillingSink,
     pub otel: OtelSpanExporter,
     pub distributed_sync: DistributedStateSync,
+    pub store: ControlPlaneStore,
     pub metrics: Arc<LoomMetrics>,
     pub allow_test_hooks: bool,
     pub embedded_router: bool,
@@ -243,6 +245,17 @@ impl ProxyState {
         }
 
         let billing_sink = BillingSink::new(cfg.billing_jsonl_path, 200);
+        let store = ControlPlaneStore::from_env();
+        if store.is_enabled() {
+            let persisted = store.load_virtual_keys();
+            if !persisted.is_empty() {
+                tracing::info!(
+                    count = persisted.len(),
+                    "Hydrated virtual API keys from SQLite WAL control-plane store"
+                );
+                cfg.auth.hydrate_persisted_keys(persisted);
+            }
+        }
 
         let state = Arc::new(Self {
             policy: ArcSwap::from_pointee(cfg.policy),
@@ -261,6 +274,7 @@ impl ProxyState {
             billing_sink,
             otel,
             distributed_sync,
+            store,
             metrics,
             allow_test_hooks: cfg.allow_test_hooks,
             embedded_router: cfg.embedded_router,
@@ -329,12 +343,57 @@ impl ProxyState {
         )
     }
 
+    pub fn new_for_test_with_store(
+        policy: RoutingPolicy,
+        cache: PrefixCache,
+        brain_url: &str,
+        auth: AuthConfig,
+        store: ControlPlaneStore,
+    ) -> Arc<Self> {
+        if store.is_enabled() {
+            auth.hydrate_persisted_keys(store.load_virtual_keys());
+        }
+        Self::new_for_test_internal(
+            policy,
+            cache,
+            brain_url,
+            false,
+            auth,
+            store,
+            4 * 1024 * 1024,
+            4096,
+        )
+    }
+
     pub fn new_for_test_full(
         policy: RoutingPolicy,
         cache: PrefixCache,
         brain_url: &str,
         allow_test_hooks: bool,
         auth: AuthConfig,
+        max_body_bytes: usize,
+        max_concurrent_requests: usize,
+    ) -> Arc<Self> {
+        Self::new_for_test_internal(
+            policy,
+            cache,
+            brain_url,
+            allow_test_hooks,
+            auth,
+            ControlPlaneStore::disabled(),
+            max_body_bytes,
+            max_concurrent_requests,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_test_internal(
+        policy: RoutingPolicy,
+        cache: PrefixCache,
+        brain_url: &str,
+        allow_test_hooks: bool,
+        auth: AuthConfig,
+        store: ControlPlaneStore,
         max_body_bytes: usize,
         max_concurrent_requests: usize,
     ) -> Arc<Self> {
@@ -390,6 +449,7 @@ impl ProxyState {
             billing_sink: BillingSink::in_memory_only(200),
             otel: OtelSpanExporter::disabled(),
             distributed_sync: DistributedStateSync::disabled(),
+            store,
             metrics,
             allow_test_hooks,
             embedded_router: false,

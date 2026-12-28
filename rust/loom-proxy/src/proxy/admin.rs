@@ -84,6 +84,40 @@ pub struct RotateKeyRequest {
     pub rate_limit_rpm: Option<u32>,
 }
 
+pub async fn admin_list_keys(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        return *resp;
+    }
+    let keys = state.auth.list_keys_sanitized();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "store_enabled": state.store.is_enabled(),
+            "auth_mode": state.auth.mode,
+            "keys": keys,
+        })),
+    )
+        .into_response()
+}
+
+pub async fn admin_policy_history(
+    State(state): State<Arc<ProxyState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Metrics) {
+        return *resp;
+    }
+    let revisions = state.store.list_policy_revisions(50);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "store_enabled": state.store.is_enabled(),
+            "revisions": revisions,
+        })),
+    )
+        .into_response()
+}
+
 pub async fn admin_revoke_key(
     State(state): State<Arc<ProxyState>>,
     headers: HeaderMap,
@@ -94,6 +128,16 @@ pub async fn admin_revoke_key(
         Err(resp) => return *resp,
     };
     let revoked = state.auth.revoke_key(&req.key_id, &admin.key_id);
+    let _ = state.store.mark_key_revoked(&req.key_id);
+    if let Some(rec) = state.auth.get_key_record(&req.key_id) {
+        let _ = state.store.upsert_virtual_key(&rec);
+    }
+    state.store.record_audit_event(
+        &admin.key_id,
+        "key_revoke",
+        &req.key_id,
+        if revoked { "revoked" } else { "not_found" },
+    );
     if revoked && state.distributed_sync.is_enabled() {
         let _ = state
             .distributed_sync
@@ -139,12 +183,21 @@ pub async fn admin_rotate_key(
         expires_at_epoch_secs: None,
         revoked: false,
     };
+    let _ = state.store.upsert_virtual_key(&rec);
     state.auth.rotate_key(
         req.old_key_id.as_deref(),
         req.grace_window_secs.unwrap_or(300),
         rec,
         &admin.key_id,
     );
+    if let Some(ref old_id) = req.old_key_id {
+        if let Some(old_rec) = state.auth.get_key_record(old_id) {
+            let _ = state.store.upsert_virtual_key(&old_rec);
+        }
+    }
+    state
+        .store
+        .record_audit_event(&admin.key_id, "key_rotate", &req.new_key_id, "active");
     (
         StatusCode::OK,
         Json(json!({"status": "rotated", "new_key_id": req.new_key_id})),
@@ -157,7 +210,16 @@ pub async fn admin_audit_log(State(state): State<Arc<ProxyState>>, headers: Head
         return *resp;
     }
     let events = state.auth.recent_audit_events();
-    (StatusCode::OK, Json(json!({"events": events}))).into_response()
+    let persisted_events = state.store.list_audit_events(100);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "events": events,
+            "persisted_events": persisted_events,
+            "store_enabled": state.store.is_enabled(),
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -171,9 +233,10 @@ pub async fn admin_reload_policy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = state.auth.authenticate_headers(&headers, KeyRole::Admin) {
-        return *resp;
-    }
+    let admin = match state.auth.authenticate_headers(&headers, KeyRole::Admin) {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
     let req: ReloadPolicyRequest = if body.is_empty() {
         ReloadPolicyRequest::default()
     } else {
@@ -190,25 +253,43 @@ pub async fn admin_reload_policy(
             }
         }
     };
-    let res = match req.yaml {
-        Some(ref y) => state.reload_policy_from_yaml(y),
-        None => state.reload_policy_from_disk(),
+    let (res, yaml_snapshot) = match req.yaml {
+        Some(ref y) => (state.reload_policy_from_yaml(y), Some(y.clone())),
+        None => {
+            let disk_yaml = std::fs::read_to_string(&state.policy_path).ok();
+            (state.reload_policy_from_disk(), disk_yaml)
+        }
     };
     match res {
-        Ok(version) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "reloaded",
-                "version": version,
-                "reload_count": state.metrics.config_reloads_total.get(),
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"status": "rejected", "error": err})),
-        )
-            .into_response(),
+        Ok(version) => {
+            if let Some(ref y) = yaml_snapshot {
+                state
+                    .store
+                    .record_policy_revision(&version, &admin.key_id, y);
+            }
+            state
+                .store
+                .record_audit_event(&admin.key_id, "policy_reload", &version, "reloaded");
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "reloaded",
+                    "version": version,
+                    "reload_count": state.metrics.config_reloads_total.get(),
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            state
+                .store
+                .record_audit_event(&admin.key_id, "policy_reload", "invalid", "rejected");
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"status": "rejected", "error": err})),
+            )
+                .into_response()
+        }
     }
 }
 
