@@ -18,8 +18,6 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
-
 
 @dataclass(frozen=True)
 class ProviderWireContract:
@@ -204,6 +202,8 @@ def run_live_smoke(
         raise PermissionError(
             f"Provider '{provider}' incurs external API cost. Pass --confirm-paid-api to execute."
         )
+    import httpx
+
     api_key = os.getenv("LOOM_API_KEY", "").strip()
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     with httpx.Client(timeout=30.0) as client:
